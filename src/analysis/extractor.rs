@@ -51,13 +51,19 @@ pub fn extract_from_blob(
     };
 
     let mut parser = Parser::new();
-    parser
-        .set_language(&ts_lang)
-        .map_err(|e| format!("failed to configure Tree-sitter for {}: {e}", language.as_str()))?;
+    parser.set_language(&ts_lang).map_err(|e| {
+        format!(
+            "failed to configure Tree-sitter for {}: {e}",
+            language.as_str()
+        )
+    })?;
 
-    let tree = parser
-        .parse(source, None)
-        .ok_or_else(|| format!("Tree-sitter failed to produce syntax tree for {}", file_path.display_lossy()))?;
+    let tree = parser.parse(source, None).ok_or_else(|| {
+        format!(
+            "Tree-sitter failed to produce syntax tree for {}",
+            file_path.display_lossy()
+        )
+    })?;
 
     let mut ctx = ExtractContext {
         source,
@@ -76,14 +82,17 @@ pub fn extract_from_blob(
             side: Some(side),
             blob_oid: Some(blob_oid.clone()),
             range: None,
-            message: "source blob contains invalid UTF-8 bytes; names/signatures decoded lossily".to_string(),
+            message: "source blob contains invalid UTF-8 bytes; names/signatures decoded lossily"
+                .to_string(),
         });
     }
 
     let root = tree.root_node();
     match language {
         Language::Rust => walk_rust(&mut ctx, root, None),
-        Language::JavaScript | Language::TypeScript | Language::Tsx => walk_js_ts(&mut ctx, root, None),
+        Language::JavaScript | Language::TypeScript | Language::Tsx => {
+            walk_js_ts(&mut ctx, root, None)
+        }
         Language::Python => walk_python(&mut ctx, root, None),
         Language::Unsupported => {}
     }
@@ -169,7 +178,11 @@ impl<'a> ExtractContext<'a> {
 
     fn push_import(&mut self, node: Node<'_>, module_path: String, imported_names: Vec<String>) {
         let raw_statement = truncate_chars(
-            &self.text(node).split_whitespace().collect::<Vec<_>>().join(" "),
+            &self
+                .text(node)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
             MAX_SIGNATURE_CHARS,
         );
         self.imports.push(ImportDeclaration {
@@ -239,7 +252,13 @@ fn walk_rust(ctx: &mut ExtractContext<'_>, node: Node<'_>, parent: Option<&str>)
             }
             "struct_item" => {
                 if let Some(name_node) = child.child_by_field_name("name") {
-                    ctx.push_symbol(child, SymbolKind::Struct, ctx.text(name_node), parent, &['{', ';']);
+                    ctx.push_symbol(
+                        child,
+                        SymbolKind::Struct,
+                        ctx.text(name_node),
+                        parent,
+                        &['{', ';'],
+                    );
                 }
             }
             "enum_item" => {
@@ -272,12 +291,24 @@ fn walk_rust(ctx: &mut ExtractContext<'_>, node: Node<'_>, parent: Option<&str>)
             }
             "type_item" => {
                 if let Some(name_node) = child.child_by_field_name("name") {
-                    ctx.push_symbol(child, SymbolKind::TypeAlias, ctx.text(name_node), parent, &['=']);
+                    ctx.push_symbol(
+                        child,
+                        SymbolKind::TypeAlias,
+                        ctx.text(name_node),
+                        parent,
+                        &['='],
+                    );
                 }
             }
             "const_item" | "static_item" => {
                 if let Some(name_node) = child.child_by_field_name("name") {
-                    ctx.push_symbol(child, SymbolKind::Constant, ctx.text(name_node), parent, &['=']);
+                    ctx.push_symbol(
+                        child,
+                        SymbolKind::Constant,
+                        ctx.text(name_node),
+                        parent,
+                        &['='],
+                    );
                 }
             }
             "mod_item" => {
@@ -336,7 +367,13 @@ fn walk_js_ts(ctx: &mut ExtractContext<'_>, node: Node<'_>, parent: Option<&str>
             }
             "function_declaration" | "generator_function_declaration" => {
                 if let Some(name_node) = child.child_by_field_name("name") {
-                    ctx.push_symbol(child, SymbolKind::Function, ctx.text(name_node), parent, &['{']);
+                    ctx.push_symbol(
+                        child,
+                        SymbolKind::Function,
+                        ctx.text(name_node),
+                        parent,
+                        &['{'],
+                    );
                 }
             }
             "class_declaration" | "abstract_class_declaration" => {
@@ -350,17 +387,35 @@ fn walk_js_ts(ctx: &mut ExtractContext<'_>, node: Node<'_>, parent: Option<&str>
             }
             "method_definition" | "method_signature" => {
                 if let Some(name_node) = child.child_by_field_name("name") {
-                    ctx.push_symbol(child, SymbolKind::Method, ctx.text(name_node), parent, &['{', ';']);
+                    ctx.push_symbol(
+                        child,
+                        SymbolKind::Method,
+                        ctx.text(name_node),
+                        parent,
+                        &['{', ';'],
+                    );
                 }
             }
             "interface_declaration" => {
                 if let Some(name_node) = child.child_by_field_name("name") {
-                    ctx.push_symbol(child, SymbolKind::Interface, ctx.text(name_node), parent, &['{']);
+                    ctx.push_symbol(
+                        child,
+                        SymbolKind::Interface,
+                        ctx.text(name_node),
+                        parent,
+                        &['{'],
+                    );
                 }
             }
             "type_alias_declaration" => {
                 if let Some(name_node) = child.child_by_field_name("name") {
-                    ctx.push_symbol(child, SymbolKind::TypeAlias, ctx.text(name_node), parent, &['=']);
+                    ctx.push_symbol(
+                        child,
+                        SymbolKind::TypeAlias,
+                        ctx.text(name_node),
+                        parent,
+                        &['='],
+                    );
                 }
             }
             "enum_declaration" => {
@@ -376,13 +431,14 @@ fn walk_js_ts(ctx: &mut ExtractContext<'_>, node: Node<'_>, parent: Option<&str>
                         && let Some(name_node) = decl.child_by_field_name("name")
                     {
                         let val_kind = decl.child_by_field_name("value").map(|n| n.kind());
-                        let sym_kind = if matches!(val_kind, Some("arrow_function" | "function_expression")) {
-                            SymbolKind::Function
-                        } else if is_const {
-                            SymbolKind::Constant
-                        } else {
-                            SymbolKind::Variable
-                        };
+                        let sym_kind =
+                            if matches!(val_kind, Some("arrow_function" | "function_expression")) {
+                                SymbolKind::Function
+                            } else if is_const {
+                                SymbolKind::Constant
+                            } else {
+                                SymbolKind::Variable
+                            };
                         ctx.push_symbol(child, sym_kind, ctx.text(name_node), parent, &['{', ';']);
                     }
                 }
@@ -406,7 +462,11 @@ fn strip_quotes(s: &str) -> String {
     trimmed
         .strip_prefix('"')
         .and_then(|v| v.strip_suffix('"'))
-        .or_else(|| trimmed.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|v| v.strip_suffix('\''))
+        })
         .unwrap_or(trimmed)
         .to_string()
 }

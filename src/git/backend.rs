@@ -1,7 +1,6 @@
 //! Subprocess-based `GitBackend` implementation.
 
 use crate::diff::{DEFAULT_DIFF_SPOOL_THRESHOLD_BYTES, DiffStorage};
-use crate::diff::{DiffStorage, DEFAULT_DIFF_SPOOL_THRESHOLD_BYTES};
 use crate::git::parser::{has_unmerged_index_entries, parse_staged_manifest};
 use crate::git::runner::{run_git_checked, run_git_raw, run_git_to_diff_storage};
 use crate::git::snapshot::{HeadState, ObjectId, RepositorySnapshot, SnapshotFingerprint};

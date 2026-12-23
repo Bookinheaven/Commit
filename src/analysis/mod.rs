@@ -12,10 +12,9 @@ pub mod model;
 pub use grouping::build_change_groups;
 pub use language::detect_language;
 pub use model::{
-    ChangeGroup, Confidence, DiffStatusSummary, EvidenceCategory, ExtractedSymbol,
-    FileRelationship, FileStructuralAnalysis, HunkSymbolAssociation, ImportDeclaration, Language,
-    ParseDiagnostic, ParserStatus, RelationshipReason, SourceRange, SourceSide,
-    StructuralAnalysis, SymbolKind,
+    ChangeGroup, Confidence, EvidenceCategory, ExtractedSymbol, FileRelationship,
+    FileStructuralAnalysis, HunkSymbolAssociation, ImportDeclaration, Language, ParseDiagnostic,
+    ParserStatus, RelationshipReason, SourceRange, SourceSide, StructuralAnalysis, SymbolKind,
 };
 
 use crate::diff::{DiffHunk, DiffLineKind, ParsedFileDiff, ParsedStagedDiff};
@@ -179,7 +178,12 @@ fn analyze_single_file<B: GitBackend>(
 
     // Associate each changed diff hunk with overlapping Old/New symbols.
     for (hunk_idx, hunk) in file_diff.hunks.iter().enumerate() {
-        associate_hunk_with_symbols(hunk_idx, hunk, &result.symbols, &mut result.hunk_associations);
+        associate_hunk_with_symbols(
+            hunk_idx,
+            hunk,
+            &result.symbols,
+            &mut result.hunk_associations,
+        );
     }
 
     result

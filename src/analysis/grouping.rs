@@ -45,8 +45,12 @@ pub fn build_change_groups(
 
     let mut groups: Vec<ChangeGroup> = Vec::new();
     for (group_id, indices) in buckets.into_values().enumerate() {
-        let file_set: BTreeSet<&RepoPath> = indices.iter().map(|&idx| &files[idx].file_path).collect();
-        let group_files: Vec<RepoPath> = indices.iter().map(|&idx| files[idx].file_path.clone()).collect();
+        let file_set: BTreeSet<&RepoPath> =
+            indices.iter().map(|&idx| &files[idx].file_path).collect();
+        let group_files: Vec<RepoPath> = indices
+            .iter()
+            .map(|&idx| files[idx].file_path.clone())
+            .collect();
         let mut hunk_refs = Vec::new();
         for &idx in &indices {
             for h_idx in 0..files[idx].hunk_count {
@@ -97,22 +101,46 @@ fn find_strongest_relationship(
 ) -> Option<FileRelationship> {
     // 1. Direct import relationship between changed files (High confidence)
     if let Some(ev) = detect_import_link(a, b) {
-        return Some(make_rel(a, b, RelationshipReason::ImportDependency, ev, Confidence::High));
+        return Some(make_rel(
+            a,
+            b,
+            RelationshipReason::ImportDependency,
+            ev,
+            Confidence::High,
+        ));
     }
 
     // 2. Test-to-implementation pairing (High confidence)
     if let Some(ev) = detect_test_pair(a, b) {
-        return Some(make_rel(a, b, RelationshipReason::TestImplementationPair, ev, Confidence::High));
+        return Some(make_rel(
+            a,
+            b,
+            RelationshipReason::TestImplementationPair,
+            ev,
+            Confidence::High,
+        ));
     }
 
     // 3. Shared non-trivial changed/declared symbols (Medium confidence)
     if let Some(ev) = detect_shared_symbol(a, b) {
-        return Some(make_rel(a, b, RelationshipReason::SharedChangedSymbol, ev, Confidence::Medium));
+        return Some(make_rel(
+            a,
+            b,
+            RelationshipReason::SharedChangedSymbol,
+            ev,
+            Confidence::Medium,
+        ));
     }
 
     // 4. Shared non-root code directory (Low confidence)
     if let Some(ev) = detect_shared_dir(a, b) {
-        return Some(make_rel(a, b, RelationshipReason::SharedModuleDirectory, ev, Confidence::Low));
+        return Some(make_rel(
+            a,
+            b,
+            RelationshipReason::SharedModuleDirectory,
+            ev,
+            Confidence::Low,
+        ));
     }
 
     None
@@ -149,34 +177,42 @@ fn path_dir_lossy(path: &RepoPath) -> Option<String> {
     s.rsplit_once('/').map(|(d, _)| d.to_string())
 }
 
-fn detect_import_link(a: &FileStructuralAnalysis, b: &FileStructuralAnalysis) -> Option<Vec<String>> {
+fn detect_import_link(
+    a: &FileStructuralAnalysis,
+    b: &FileStructuralAnalysis,
+) -> Option<Vec<String>> {
     let mut hits = Vec::new();
-    let check = |src: &FileStructuralAnalysis, target: &FileStructuralAnalysis, hits: &mut Vec<String>| {
-        let target_stem = path_stem_lossy(target.file_path_ref());
-        if target_stem.len() < 2 || target_stem == "__init__" || target_stem == "mod" || target_stem == "index" {
-            return;
-        }
-        for imp in &src.imports {
-            let mod_norm = imp
-                .module_path
-                .replace("::", "/")
-                .replace('.', "/")
-                .trim_matches('/')
-                .to_string();
-            let segments: Vec<&str> = mod_norm.split('/').filter(|s| !s.is_empty()).collect();
-            let matches_mod = segments.contains(&target_stem.as_str())
-                || imp.imported_names.iter().any(|n| n == &target_stem);
-            if matches_mod {
-                hits.push(format!(
-                    "{} imports '{}' matching {}",
-                    src.file_path.display_lossy(),
-                    imp.module_path,
-                    target.file_path.display_lossy()
-                ));
-                break;
+    let check =
+        |src: &FileStructuralAnalysis, target: &FileStructuralAnalysis, hits: &mut Vec<String>| {
+            let target_stem = path_stem_lossy(target.file_path_ref());
+            if target_stem.len() < 2
+                || target_stem == "__init__"
+                || target_stem == "mod"
+                || target_stem == "index"
+            {
+                return;
             }
-        }
-    };
+            for imp in &src.imports {
+                let mod_norm = imp
+                    .module_path
+                    .replace("::", "/")
+                    .replace('.', "/")
+                    .trim_matches('/')
+                    .to_string();
+                let segments: Vec<&str> = mod_norm.split('/').filter(|s| !s.is_empty()).collect();
+                let matches_mod = segments.contains(&target_stem.as_str())
+                    || imp.imported_names.iter().any(|n| n == &target_stem);
+                if matches_mod {
+                    hits.push(format!(
+                        "{} imports '{}' matching {}",
+                        src.file_path.display_lossy(),
+                        imp.module_path,
+                        target.file_path.display_lossy()
+                    ));
+                    break;
+                }
+            }
+        };
 
     check(a, b, &mut hits);
     check(b, a, &mut hits);
@@ -237,7 +273,10 @@ fn detect_test_pair(a: &FileStructuralAnalysis, b: &FileStructuralAnalysis) -> O
     None
 }
 
-fn detect_shared_symbol(a: &FileStructuralAnalysis, b: &FileStructuralAnalysis) -> Option<Vec<String>> {
+fn detect_shared_symbol(
+    a: &FileStructuralAnalysis,
+    b: &FileStructuralAnalysis,
+) -> Option<Vec<String>> {
     let collect_names = |f: &FileStructuralAnalysis| -> BTreeSet<String> {
         let mut set = BTreeSet::new();
         for assoc in &f.hunk_associations {
@@ -262,11 +301,17 @@ fn detect_shared_symbol(a: &FileStructuralAnalysis, b: &FileStructuralAnalysis) 
     if shared.is_empty() {
         None
     } else {
-        Some(vec![format!("shared symbol reference(s): {}", shared.join(", "))])
+        Some(vec![format!(
+            "shared symbol reference(s): {}",
+            shared.join(", ")
+        )])
     }
 }
 
-fn detect_shared_dir(a: &FileStructuralAnalysis, b: &FileStructuralAnalysis) -> Option<Vec<String>> {
+fn detect_shared_dir(
+    a: &FileStructuralAnalysis,
+    b: &FileStructuralAnalysis,
+) -> Option<Vec<String>> {
     let dir_a = path_dir_lossy(&a.file_path)?;
     let dir_b = path_dir_lossy(&b.file_path)?;
     if dir_a == dir_b && !dir_a.is_empty() {
