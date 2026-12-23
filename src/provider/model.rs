@@ -72,6 +72,12 @@ pub struct ProviderRequest {
     pub top_p: Option<f32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stop: Vec<String>,
+    /// Optional provider-neutral JSON Schema constraining structured responses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_schema: Option<Value>,
+    /// Optional provider-neutral requested context-window size (input + output tokens).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_options: Option<ProviderSpecificOptions>,
 }
@@ -86,6 +92,8 @@ impl ProviderRequest {
             temperature: None,
             top_p: None,
             stop: Vec::new(),
+            response_schema: None,
+            context_window_tokens: None,
             provider_options: None,
         }
     }
@@ -107,6 +115,16 @@ impl ProviderRequest {
 
     pub fn with_stop(mut self, stop: Vec<String>) -> Self {
         self.stop = stop;
+        self
+    }
+
+    pub fn with_response_schema(mut self, schema: Value) -> Self {
+        self.response_schema = Some(schema);
+        self
+    }
+
+    pub fn with_context_window_tokens(mut self, tokens: u64) -> Self {
+        self.context_window_tokens = Some(tokens);
         self
     }
 

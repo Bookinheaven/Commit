@@ -3,7 +3,7 @@
 use crate::git::{FileStatus, ObjectId, RepoPath, SnapshotFingerprint, StagedObjectType};
 
 /// Explicit provenance categories aligned with the Commit architecture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum EvidenceCategory {
     DirectDiff,
     SyntacticAst,

@@ -163,13 +163,64 @@ pub fn render_context_package(
     }
 }
 
+/// Injective, deterministic ASCII/UTF-8 identifier for raw repository path bytes.
+///
+/// Valid UTF-8 characters (except `%` and control characters) are kept verbatim;
+/// `%`, ASCII control bytes, and invalid UTF-8 bytes are percent-encoded as `%XX`
+/// (uppercase hex). Distinct raw byte paths can NEVER collide.
+pub fn canonical_path_id(path: &RepoPath) -> String {
+    let bytes = path.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut idx = 0usize;
+
+    while idx < bytes.len() {
+        let slice = &bytes[idx..];
+        match std::str::from_utf8(slice) {
+            Ok(valid) => {
+                for ch in valid.chars() {
+                    if ch == '%' || ch.is_control() {
+                        for b in ch.encode_utf8(&mut [0u8; 4]).bytes() {
+                            let _ = write!(out, "%{b:02X}");
+                        }
+                    } else {
+                        out.push(ch);
+                    }
+                }
+                break;
+            }
+            Err(err) => {
+                let valid_len = err.valid_up_to();
+                if valid_len > 0 {
+                    let valid = std::str::from_utf8(&slice[..valid_len]).expect("valid prefix");
+                    for ch in valid.chars() {
+                        if ch == '%' || ch.is_control() {
+                            for b in ch.encode_utf8(&mut [0u8; 4]).bytes() {
+                                let _ = write!(out, "%{b:02X}");
+                            }
+                        } else {
+                            out.push(ch);
+                        }
+                    }
+                }
+                let invalid_len = err.error_len().unwrap_or(slice.len() - valid_len);
+                for &b in &slice[valid_len..valid_len + invalid_len] {
+                    let _ = write!(out, "%{b:02X}");
+                }
+                idx += valid_len + invalid_len;
+            }
+        }
+    }
+
+    out
+}
+
 pub(crate) fn format_repo_path(path: &RepoPath) -> String {
     let is_utf8 = std::str::from_utf8(path.as_bytes()).is_ok();
-    let escaped = escape_control_chars(&path.display_lossy());
+    let encoded = canonical_path_id(path);
     if is_utf8 {
-        escaped
+        encoded
     } else {
-        format!("{escaped} [non-utf8]")
+        format!("{encoded} [non-utf8]")
     }
 }
 
@@ -270,9 +321,40 @@ fn write_manifest_entry(out: &mut String, entry: &ManifestSummaryEntry) {
         .as_ref()
         .map(|old| format!(" (from {})", format_repo_path(old)))
         .unwrap_or_default();
+    let mut extras = Vec::new();
+    if !entry.change_note.is_empty() {
+        extras.push(entry.change_note.clone());
+    }
+    if !entry.top_changed_symbols.is_empty() {
+        let api_tag = if entry.is_public_api_change {
+            "api "
+        } else {
+            ""
+        };
+        let more = if entry.changed_symbol_count > entry.top_changed_symbols.len() {
+            format!(
+                " (+{})",
+                entry.changed_symbol_count - entry.top_changed_symbols.len()
+            )
+        } else {
+            String::new()
+        };
+        extras.push(format!(
+            "{api_tag}syms={}{more}: {}",
+            entry.changed_symbol_count,
+            entry.top_changed_symbols.join(", ")
+        ));
+    } else if !entry.key_imports.is_empty() && !entry.detailed_evidence_included {
+        extras.push(format!("imports: {}", entry.key_imports.join(", ")));
+    }
+    let extra_str = if extras.is_empty() {
+        String::new()
+    } else {
+        format!(" | {}", extras.join("; "))
+    };
     let _ = writeln!(
         out,
-        "  {} {}{} [{} {} {} {}]",
+        "  {} {}{} [{} {} {} {}{extra_str}]",
         entry.status.as_code(),
         format_repo_path(&entry.path),
         rename_note,

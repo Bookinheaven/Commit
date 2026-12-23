@@ -34,6 +34,16 @@ pub struct ManifestSummaryEntry {
     pub hunk_count: usize,
     pub has_non_utf8_path: bool,
     pub detailed_evidence_included: bool,
+    /// True when any hunk-associated changed symbol marks a public/exported API.
+    pub is_public_api_change: bool,
+    /// Total count of changed (hunk-associated) AST symbols in this file.
+    pub changed_symbol_count: usize,
+    /// Up to 4 compact changed symbol descriptors (e.g. `fn run_snapshot`).
+    pub top_changed_symbols: Vec<String>,
+    /// Up to 2 compact import module names when helpful for summary-only context.
+    pub key_imports: Vec<String>,
+    /// Explicit note for files without textual diff hunks (binary, mode-only, symlink, etc.).
+    pub change_note: String,
 }
 
 /// Summary of the entire staged manifest (never hides staged files).
@@ -106,6 +116,7 @@ pub enum ExclusionReason {
     MaxEvidenceUnitsLimit,
     DuplicateEvidence,
     UnrelatedLowSignal,
+    UnsupportedEvidence,
 }
 
 /// Traceable explanation for why an individual evidence unit was included or omitted.

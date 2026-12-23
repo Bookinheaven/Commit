@@ -264,13 +264,49 @@ pub fn compile_context(
 
     stats.total_hunks = hunk_candidates.len();
 
-    // Sort direct hunks deterministically: primary hunk per file first, then additional hunks.
-    hunk_candidates.sort_by(|a, b| {
-        a.priority
-            .cmp(&b.priority)
-            .then_with(|| a.file_path.cmp(&b.file_path))
-            .then_with(|| a.hunk_index.cmp(&b.hunk_index))
-    });
+    // Rank direct hunks for coverage & diversity (never dominated by lexicographic path order):
+    // - Primary hunks before additional hunks.
+    // - Within each content tier (0=source/config/migrations, 1=docs, 2=lockfiles),
+    //   interleave round-robin across directories ordered by explainable impact signals
+    //   (deletions/renames, config/migration, public API change, test/impl pair,
+    //   changed symbol count, change magnitude, path tie-breaker).
+    let paired_test_files: BTreeSet<RepoPath> = analysis
+        .all_relationships
+        .iter()
+        .filter(|r| r.reason == RelationshipReason::TestImplementationPair)
+        .flat_map(|r| [r.file_a.clone(), r.file_b.clone()])
+        .collect();
+    let changed_sym_counts: BTreeMap<RepoPath, (usize, bool)> = {
+        let mut map: BTreeMap<RepoPath, (usize, bool)> = BTreeMap::new();
+        for f in &analysis.files {
+            let mut seen = BTreeSet::new();
+            let mut is_pub = false;
+            for assoc in &f.hunk_associations {
+                seen.insert((
+                    side_ord(assoc.side),
+                    assoc.symbol_name.as_str(),
+                    assoc.symbol_range.start_line,
+                ));
+                if let Some(sym) = f.symbols.iter().find(|s| {
+                    s.side == assoc.side
+                        && s.name == assoc.symbol_name
+                        && s.range.start_line == assoc.symbol_range.start_line
+                }) && is_public_api_signature(&sym.signature)
+                {
+                    is_pub = true;
+                }
+            }
+            map.insert(f.file_path.clone(), (seen.len(), is_pub));
+        }
+        map
+    };
+
+    rank_hunk_candidates_for_coverage(
+        &mut hunk_candidates,
+        &file_diffs,
+        &paired_test_files,
+        &changed_sym_counts,
+    );
     direct_non_hunk_candidates.sort_by(|a, b| a.file_path.cmp(&b.file_path));
 
     // Deduplicate changed symbols (only those associated with hunks).
@@ -459,7 +495,50 @@ pub fn compile_context(
         }
     }
 
-    for cand in &hunk_candidates {
+    // Reserve a bounded share of remaining evidence capacity for compact AST symbols,
+    // imports, and heuristic relationships so oversized diff hunks cannot starve all
+    // structural evidence down to zero. DirectDiff still receives 75% of the budget in Pass 1,
+    // and Pass 3 reclaims any leftover capacity for omitted hunks.
+    let remaining_after_base_bytes = budget.max_serialized_bytes.saturating_sub(used_bytes);
+    let remaining_after_base_tokens = available_tokens.saturating_sub(used_tokens);
+    let has_structural_candidates = !symbol_candidates.is_empty()
+        || !import_candidates.is_empty()
+        || !rel_candidates.is_empty();
+    let structural_reserve_bytes = if has_structural_candidates {
+        (remaining_after_base_bytes / 4).min(remaining_after_base_bytes)
+    } else {
+        0
+    };
+    let structural_reserve_tokens = if has_structural_candidates {
+        (remaining_after_base_tokens / 4).min(remaining_after_base_tokens)
+    } else {
+        0
+    };
+    let diff_pass1_byte_ceiling = budget
+        .max_serialized_bytes
+        .saturating_sub(structural_reserve_bytes);
+    let diff_pass1_token_ceiling = available_tokens.saturating_sub(structural_reserve_tokens);
+
+    let primary_file_count = hunk_candidates
+        .iter()
+        .filter(|c| c.priority == EvidencePriority::DirectStagedPrimary)
+        .map(|c| &c.file_path)
+        .collect::<BTreeSet<_>>()
+        .len();
+    let target_files = budget
+        .max_selected_files
+        .unwrap_or(primary_file_count)
+        .min(primary_file_count)
+        .max(1);
+    let diff_alloc_bytes = diff_pass1_byte_ceiling.saturating_sub(used_bytes);
+    let diff_alloc_tokens = diff_pass1_token_ceiling.saturating_sub(used_tokens);
+    let per_file_cap_bytes = (diff_alloc_bytes / target_files).max(512);
+    let per_file_cap_tokens = (diff_alloc_tokens / target_files as u64).max(128);
+    let mut per_file_used_bytes: BTreeMap<RepoPath, usize> = BTreeMap::new();
+    let mut per_file_used_tokens: BTreeMap<RepoPath, u64> = BTreeMap::new();
+    let mut deferred_hunks: Vec<usize> = Vec::new();
+
+    for (cand_idx, cand) in hunk_candidates.iter().enumerate() {
         let is_new_file = !selected_file_set.contains(&cand.file_path);
         if is_new_file
             && let Some(max_files) = budget.max_selected_files
@@ -534,25 +613,49 @@ pub fn compile_context(
         let needed_bytes = cand.est_bytes.saturating_add(header_extra_bytes);
         let needed_tokens = cand.est_tokens.saturating_add(header_extra_tokens);
 
-        let rem_bytes = budget
-            .max_serialized_bytes
-            .saturating_sub(used_bytes.saturating_add(header_extra_bytes));
-        let rem_tokens =
-            available_tokens.saturating_sub(used_tokens.saturating_add(header_extra_tokens));
+        let file_used_b = per_file_used_bytes
+            .get(&cand.file_path)
+            .copied()
+            .unwrap_or(0);
+        let file_used_t = per_file_used_tokens
+            .get(&cand.file_path)
+            .copied()
+            .unwrap_or(0);
+        let file_rem_b =
+            per_file_cap_bytes.saturating_sub(file_used_b.saturating_add(header_extra_bytes));
+        let file_rem_t =
+            per_file_cap_tokens.saturating_sub(file_used_t.saturating_add(header_extra_tokens));
 
-        if used_bytes.saturating_add(needed_bytes) <= budget.max_serialized_bytes
-            && used_tokens.saturating_add(needed_tokens) <= available_tokens
-        {
+        let global_rem_bytes =
+            diff_pass1_byte_ceiling.saturating_sub(used_bytes.saturating_add(header_extra_bytes));
+        let global_rem_tokens = diff_pass1_token_ceiling
+            .saturating_sub(used_tokens.saturating_add(header_extra_tokens));
+
+        let eff_rem_bytes = global_rem_bytes.min(file_rem_b);
+        let eff_rem_tokens = global_rem_tokens.min(file_rem_t);
+
+        let fits_complete = used_bytes.saturating_add(needed_bytes) <= diff_pass1_byte_ceiling
+            && used_tokens.saturating_add(needed_tokens) <= diff_pass1_token_ceiling
+            && file_used_b.saturating_add(needed_bytes) <= per_file_cap_bytes
+            && file_used_t.saturating_add(needed_tokens) <= per_file_cap_tokens;
+
+        if fits_complete {
             let selected = build_complete_selected_hunk(&fp, cand.hunk);
             used_bytes += needed_bytes;
             used_tokens += needed_tokens;
+            *per_file_used_bytes
+                .entry(cand.file_path.clone())
+                .or_default() += needed_bytes;
+            *per_file_used_tokens
+                .entry(cand.file_path.clone())
+                .or_default() += needed_tokens;
             file_header_charged.insert(cand.file_path.clone());
             selected_file_set.insert(cand.file_path.clone());
             selected_hunk_keys.insert((cand.file_path.clone(), cand.hunk_index));
             selected_unit_count += 1;
             if let Some(ctx) = file_contexts.get_mut(&cand.file_path) {
                 if ctx.selection_reason.is_empty() {
-                    ctx.selection_reason = "direct staged diff hunks".to_string();
+                    ctx.selection_reason = "direct staged diff hunks (fair-share pass)".to_string();
                 }
                 ctx.hunks.push(selected);
             }
@@ -580,12 +683,19 @@ pub fn compile_context(
                     "complete additional hunk for staged file".to_string()
                 },
             );
-        } else if let Some((partial, p_bytes, p_tokens)) =
-            build_partial_hunk(&fp, cand.hunk, rem_bytes, rem_tokens, estimator)
+        } else if is_new_file
+            && let Some((partial, p_bytes, p_tokens)) =
+                build_partial_hunk(&fp, cand.hunk, eff_rem_bytes, eff_rem_tokens, estimator)
         {
             let omitted_count = partial.original_line_count - partial.included_line_count;
             used_bytes += header_extra_bytes + p_bytes;
             used_tokens += header_extra_tokens + p_tokens;
+            *per_file_used_bytes
+                .entry(cand.file_path.clone())
+                .or_default() += header_extra_bytes + p_bytes;
+            *per_file_used_tokens
+                .entry(cand.file_path.clone())
+                .or_default() += header_extra_tokens + p_tokens;
             file_header_charged.insert(cand.file_path.clone());
             selected_file_set.insert(cand.file_path.clone());
             selected_hunk_keys.insert((cand.file_path.clone(), cand.hunk_index));
@@ -595,7 +705,7 @@ pub fn compile_context(
                 code: "partial_hunk",
                 file_path: Some(cand.file_path.clone()),
                 message: format!(
-                    "hunk #{} partially selected ({}/{} lines; {} omitted) to fit preliminary budget",
+                    "hunk #{} partially selected ({}/{} lines; {} omitted) under per-file allocation",
                     cand.hunk_index,
                     partial.included_line_count,
                     partial.original_line_count,
@@ -604,7 +714,8 @@ pub fn compile_context(
             });
             if let Some(ctx) = file_contexts.get_mut(&cand.file_path) {
                 if ctx.selection_reason.is_empty() {
-                    ctx.selection_reason = "direct staged diff (partial hunk fit)".to_string();
+                    ctx.selection_reason =
+                        "direct staged diff (bounded partial hunk fit)".to_string();
                 }
                 ctx.hunks.push(partial);
             }
@@ -627,35 +738,11 @@ pub fn compile_context(
                 p_tokens,
                 p_bytes,
                 format!(
-                    "partial hunk selected ({omitted_count} lines omitted) due to budget limit"
+                    "partial hunk selected under per-file allocation ({omitted_count} lines omitted)"
                 ),
             );
         } else {
-            let reason = if used_bytes.saturating_add(needed_bytes) > budget.max_serialized_bytes {
-                ExclusionReason::BudgetByteLimit
-            } else {
-                ExclusionReason::BudgetTokenLimit
-            };
-            push_decision(
-                &mut decisions,
-                &fp,
-                EvidenceUnitKind::DiffHunk,
-                EvidenceCategory::DirectDiff,
-                cand.priority,
-                Some(cand.file_path.clone()),
-                None,
-                Some(cand.hunk_index),
-                None,
-                None,
-                None,
-                None,
-                None,
-                DecisionOutcome::Omitted,
-                Some(reason),
-                cand.est_tokens,
-                cand.est_bytes,
-                "hunk omitted because neither full nor partial slice fits budget".to_string(),
-            );
+            deferred_hunks.push(cand_idx);
         }
     }
 
@@ -675,11 +762,45 @@ pub fn compile_context(
     symbol_candidates.sort_by(|a, b| {
         a.priority
             .cmp(&b.priority)
+            .then_with(|| {
+                is_public_api_signature(&b.symbol.signature)
+                    .cmp(&is_public_api_signature(&a.symbol.signature))
+            })
             .then_with(|| a.symbol.file_path.cmp(&b.symbol.file_path))
             .then_with(|| side_ord(a.symbol.side).cmp(&side_ord(b.symbol.side)))
             .then_with(|| a.symbol.range.start_line.cmp(&b.symbol.range.start_line))
             .then_with(|| a.symbol.name.cmp(&b.symbol.name))
     });
+    // Interleave changed symbols round-robin per file so one large module cannot consume
+    // the entire AST symbol reservation.
+    interleave_symbols_by_file(&mut symbol_candidates);
+
+    // Reserve a modest slice of the structural budget for high-confidence cross-file
+    // relationships (ImportDependency / TestImplementationPair) so symbols do not
+    // consume 100% of the structural allowance before relationships are considered.
+    let has_rel_candidates = rel_candidates.iter().any(|r| {
+        matches!(
+            r.priority,
+            EvidencePriority::ImportRelationship | EvidencePriority::TestRelationship
+        )
+    });
+    let rel_reserve_bytes = if has_rel_candidates {
+        budget
+            .max_serialized_bytes
+            .saturating_sub(used_bytes)
+            .min(1_200)
+    } else {
+        0
+    };
+    let rel_reserve_tokens = if has_rel_candidates {
+        available_tokens.saturating_sub(used_tokens).min(300)
+    } else {
+        0
+    };
+    let sym_byte_ceiling = budget
+        .max_serialized_bytes
+        .saturating_sub(rel_reserve_bytes);
+    let sym_token_ceiling = available_tokens.saturating_sub(rel_reserve_tokens);
 
     let mut symbols_section_charged = false;
     for cand in &symbol_candidates {
@@ -716,14 +837,43 @@ pub fn compile_context(
         if used_bytes
             .saturating_add(need_b)
             .saturating_add(summary_headroom_bytes)
-            <= budget.max_serialized_bytes
+            <= sym_byte_ceiling
             && used_tokens
                 .saturating_add(need_t)
                 .saturating_add(summary_headroom_tokens)
-                <= available_tokens
+                <= sym_token_ceiling
         {
-            // Attach to file context if present.
-            if let Some(ctx) = file_contexts.get_mut(&cand.symbol.file_path) {
+            // Only attach/charge symbols for files that are (or can be) included in `selected_files`.
+            let can_include_file = selected_file_set.contains(&cand.symbol.file_path)
+                || budget
+                    .max_selected_files
+                    .is_none_or(|max| selected_file_set.len() < max);
+            if !can_include_file {
+                push_decision(
+                    &mut decisions,
+                    &fp,
+                    EvidenceUnitKind::ChangedSymbol,
+                    EvidenceCategory::SyntacticAst,
+                    cand.priority,
+                    Some(cand.symbol.file_path.clone()),
+                    None,
+                    cand.symbol.matched_hunk_indices.first().copied(),
+                    Some(cand.symbol.name.clone()),
+                    None,
+                    Some(cand.symbol.side),
+                    Some(cand.symbol.blob_oid.clone()),
+                    Some(cand.symbol.range),
+                    DecisionOutcome::Omitted,
+                    Some(ExclusionReason::MaxSelectedFilesLimit),
+                    cand.est_tokens,
+                    cand.est_bytes,
+                    "changed symbol omitted due to max_selected_files limit".to_string(),
+                );
+            } else if let Some(ctx) = file_contexts.get_mut(&cand.symbol.file_path) {
+                selected_file_set.insert(cand.symbol.file_path.clone());
+                if ctx.selection_reason.is_empty() {
+                    ctx.selection_reason = "changed AST symbol summary".to_string();
+                }
                 used_bytes += need_b;
                 used_tokens += need_t;
                 symbols_section_charged = true;
@@ -792,7 +942,19 @@ pub fn compile_context(
             SupplementalCandidate::Import(imp),
         ));
     }
-    for rel in &rel_candidates {
+    let mut sorted_rels: Vec<&RelationshipCandidate> = rel_candidates.iter().collect();
+    sorted_rels.sort_by(|a, b| {
+        let a_both_sel =
+            selected_file_set.contains(&a.rel.file_a) && selected_file_set.contains(&a.rel.file_b);
+        let b_both_sel =
+            selected_file_set.contains(&b.rel.file_a) && selected_file_set.contains(&b.rel.file_b);
+        b_both_sel
+            .cmp(&a_both_sel)
+            .then_with(|| a.priority.cmp(&b.priority))
+            .then_with(|| a.rel.file_a.cmp(&b.rel.file_a))
+            .then_with(|| a.rel.file_b.cmp(&b.rel.file_b))
+    });
+    for rel in sorted_rels {
         supplemental.push((rel.priority, SupplementalCandidate::Relationship(rel)));
     }
     supplemental.sort_by(|a, b| {
@@ -864,7 +1026,37 @@ pub fn compile_context(
                         .saturating_add(summary_headroom_tokens)
                         <= available_tokens
                 {
-                    if let Some(ctx) = file_contexts.get_mut(&cand.import.file_path) {
+                    let can_include_file = selected_file_set.contains(&cand.import.file_path)
+                        || budget
+                            .max_selected_files
+                            .is_none_or(|max| selected_file_set.len() < max);
+                    if !can_include_file {
+                        push_decision(
+                            &mut decisions,
+                            &fp,
+                            EvidenceUnitKind::ImportDeclaration,
+                            EvidenceCategory::SyntacticAst,
+                            priority,
+                            Some(cand.import.file_path.clone()),
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(cand.import.side),
+                            Some(cand.import.blob_oid.clone()),
+                            Some(cand.import.range),
+                            DecisionOutcome::Omitted,
+                            Some(ExclusionReason::MaxSelectedFilesLimit),
+                            cand.est_tokens,
+                            cand.est_bytes,
+                            "import declaration omitted due to max_selected_files limit"
+                                .to_string(),
+                        );
+                    } else if let Some(ctx) = file_contexts.get_mut(&cand.import.file_path) {
+                        selected_file_set.insert(cand.import.file_path.clone());
+                        if ctx.selection_reason.is_empty() {
+                            ctx.selection_reason = "syntactic import context".to_string();
+                        }
                         used_bytes += need_b;
                         used_tokens += need_t;
                         imports_section_charged = true;
@@ -1017,6 +1209,214 @@ pub fn compile_context(
                     );
                 }
             }
+        }
+    }
+
+    // Pass 3: Reclaim any leftover capacity for deferred direct diff hunks (or record accurate omission).
+    for cand_idx in deferred_hunks {
+        let cand = &hunk_candidates[cand_idx];
+        let is_new_file = !selected_file_set.contains(&cand.file_path);
+        if is_new_file
+            && let Some(max_files) = budget.max_selected_files
+            && selected_file_set.len() >= max_files
+        {
+            push_decision(
+                &mut decisions,
+                &fp,
+                EvidenceUnitKind::DiffHunk,
+                EvidenceCategory::DirectDiff,
+                cand.priority,
+                Some(cand.file_path.clone()),
+                None,
+                Some(cand.hunk_index),
+                None,
+                None,
+                None,
+                None,
+                None,
+                DecisionOutcome::Omitted,
+                Some(ExclusionReason::MaxSelectedFilesLimit),
+                cand.est_tokens,
+                cand.est_bytes,
+                "hunk omitted due to max_selected_files limit".to_string(),
+            );
+            continue;
+        }
+        if let Some(max_units) = budget.max_evidence_units
+            && selected_unit_count >= max_units
+        {
+            push_decision(
+                &mut decisions,
+                &fp,
+                EvidenceUnitKind::DiffHunk,
+                EvidenceCategory::DirectDiff,
+                cand.priority,
+                Some(cand.file_path.clone()),
+                None,
+                Some(cand.hunk_index),
+                None,
+                None,
+                None,
+                None,
+                None,
+                DecisionOutcome::Omitted,
+                Some(ExclusionReason::MaxEvidenceUnitsLimit),
+                cand.est_tokens,
+                cand.est_bytes,
+                "hunk omitted due to max_evidence_units limit".to_string(),
+            );
+            continue;
+        }
+
+        let header_extra_bytes = if !file_header_charged.contains(&cand.file_path) {
+            file_contexts
+                .get(&cand.file_path)
+                .map(|c| {
+                    estimate_file_header_bytes(
+                        c.status,
+                        &c.file_path,
+                        c.old_path.as_ref(),
+                        c.evidence_kind,
+                        c.language,
+                        c.total_hunks_in_file,
+                    )
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let header_extra_tokens = approx_tokens_for_bytes_len(header_extra_bytes, estimator);
+        let needed_bytes = cand.est_bytes.saturating_add(header_extra_bytes);
+        let needed_tokens = cand.est_tokens.saturating_add(header_extra_tokens);
+
+        let rem_bytes = budget.max_serialized_bytes.saturating_sub(
+            used_bytes
+                .saturating_add(header_extra_bytes)
+                .saturating_add(summary_headroom_bytes),
+        );
+        let rem_tokens = available_tokens.saturating_sub(
+            used_tokens
+                .saturating_add(header_extra_tokens)
+                .saturating_add(summary_headroom_tokens),
+        );
+
+        if used_bytes
+            .saturating_add(needed_bytes)
+            .saturating_add(summary_headroom_bytes)
+            <= budget.max_serialized_bytes
+            && used_tokens
+                .saturating_add(needed_tokens)
+                .saturating_add(summary_headroom_tokens)
+                <= available_tokens
+        {
+            let selected = build_complete_selected_hunk(&fp, cand.hunk);
+            used_bytes += needed_bytes;
+            used_tokens += needed_tokens;
+            file_header_charged.insert(cand.file_path.clone());
+            selected_file_set.insert(cand.file_path.clone());
+            selected_hunk_keys.insert((cand.file_path.clone(), cand.hunk_index));
+            selected_unit_count += 1;
+            if let Some(ctx) = file_contexts.get_mut(&cand.file_path) {
+                if ctx.selection_reason.is_empty() {
+                    ctx.selection_reason = "direct staged diff hunks (second pass)".to_string();
+                }
+                ctx.hunks.push(selected);
+            }
+            push_decision(
+                &mut decisions,
+                &fp,
+                EvidenceUnitKind::DiffHunk,
+                EvidenceCategory::DirectDiff,
+                cand.priority,
+                Some(cand.file_path.clone()),
+                None,
+                Some(cand.hunk_index),
+                None,
+                None,
+                None,
+                None,
+                None,
+                DecisionOutcome::Included,
+                None,
+                cand.est_tokens,
+                cand.est_bytes,
+                "complete hunk reclaimed from remaining budget".to_string(),
+            );
+        } else if is_new_file
+            && let Some((partial, p_bytes, p_tokens)) =
+                build_partial_hunk(&fp, cand.hunk, rem_bytes, rem_tokens, estimator)
+        {
+            let omitted_count = partial.original_line_count - partial.included_line_count;
+            used_bytes += header_extra_bytes + p_bytes;
+            used_tokens += header_extra_tokens + p_tokens;
+            file_header_charged.insert(cand.file_path.clone());
+            selected_file_set.insert(cand.file_path.clone());
+            selected_hunk_keys.insert((cand.file_path.clone(), cand.hunk_index));
+            selected_unit_count += 1;
+            package.diagnostics.push(ContextDiagnostic {
+                severity: DiagnosticSeverity::Warning,
+                code: "partial_hunk",
+                file_path: Some(cand.file_path.clone()),
+                message: format!(
+                    "hunk #{} partially selected ({}/{} lines; {} omitted) in second pass",
+                    cand.hunk_index,
+                    partial.included_line_count,
+                    partial.original_line_count,
+                    omitted_count
+                ),
+            });
+            if let Some(ctx) = file_contexts.get_mut(&cand.file_path) {
+                if ctx.selection_reason.is_empty() {
+                    ctx.selection_reason = "direct staged diff (partial second pass)".to_string();
+                }
+                ctx.hunks.push(partial);
+            }
+            push_decision(
+                &mut decisions,
+                &fp,
+                EvidenceUnitKind::DiffHunk,
+                EvidenceCategory::DirectDiff,
+                cand.priority,
+                Some(cand.file_path.clone()),
+                None,
+                Some(cand.hunk_index),
+                None,
+                None,
+                None,
+                None,
+                None,
+                DecisionOutcome::IncludedPartial,
+                None,
+                p_tokens,
+                p_bytes,
+                format!("partial hunk reclaimed in second pass ({omitted_count} lines omitted)"),
+            );
+        } else {
+            let reason = if used_bytes.saturating_add(needed_bytes) > budget.max_serialized_bytes {
+                ExclusionReason::BudgetByteLimit
+            } else {
+                ExclusionReason::BudgetTokenLimit
+            };
+            push_decision(
+                &mut decisions,
+                &fp,
+                EvidenceUnitKind::DiffHunk,
+                EvidenceCategory::DirectDiff,
+                cand.priority,
+                Some(cand.file_path.clone()),
+                None,
+                Some(cand.hunk_index),
+                None,
+                None,
+                None,
+                None,
+                None,
+                DecisionOutcome::Omitted,
+                Some(reason),
+                cand.est_tokens,
+                cand.est_bytes,
+                "hunk omitted because neither full nor partial slice fits budget".to_string(),
+            );
         }
     }
 
@@ -1224,6 +1624,17 @@ fn build_manifest_summary(
             unsupported_language_count += 1;
         }
 
+        let (is_public_api_change, changed_symbol_count, top_changed_symbols, key_imports) =
+            summarize_file_structural_evidence(fa);
+        let change_note = match evidence_kind {
+            DiffEvidenceKind::BinaryMetadata => "binary_metadata_only".to_string(),
+            DiffEvidenceKind::ModeOnlyChange => "mode_only_change".to_string(),
+            DiffEvidenceKind::SubmoduleGitlink => "submodule_gitlink".to_string(),
+            DiffEvidenceKind::SymlinkChange => "symlink_change".to_string(),
+            DiffEvidenceKind::EmptyFileChange => "empty_file_change".to_string(),
+            DiffEvidenceKind::TextHunks => String::new(),
+        };
+
         entries.push(ManifestSummaryEntry {
             path: (*path).clone(),
             old_path,
@@ -1237,6 +1648,11 @@ fn build_manifest_summary(
             hunk_count,
             has_non_utf8_path: std::str::from_utf8(path.as_bytes()).is_err(),
             detailed_evidence_included: false,
+            is_public_api_change,
+            changed_symbol_count,
+            top_changed_symbols,
+            key_imports,
+            change_note,
         });
     }
 
@@ -1708,6 +2124,241 @@ fn build_complete_selected_hunk(
         lines,
         evidence_category: EvidenceCategory::DirectDiff,
     }
+}
+
+fn is_public_api_signature(signature: &str) -> bool {
+    let s = signature.trim_start();
+    s.starts_with("pub ")
+        || s.starts_with("pub(")
+        || s.starts_with("export ")
+        || s.starts_with("class ")
+        || s.starts_with("interface ")
+}
+
+fn summarize_file_structural_evidence(
+    fa: Option<&FileStructuralAnalysis>,
+) -> (bool, usize, Vec<String>, Vec<String>) {
+    let Some(analysis) = fa else {
+        return (false, 0, Vec::new(), Vec::new());
+    };
+
+    let mut seen: BTreeSet<(u8, &str, u64)> = BTreeSet::new();
+    let mut changed: Vec<(bool, &str, SymbolKind, u64)> = Vec::new();
+    let mut any_pub = false;
+    for assoc in &analysis.hunk_associations {
+        let key = (
+            side_ord(assoc.side),
+            assoc.symbol_name.as_str(),
+            assoc.symbol_range.start_line,
+        );
+        if !seen.insert(key) {
+            continue;
+        }
+        let is_pub = analysis
+            .symbols
+            .iter()
+            .find(|s| {
+                s.side == assoc.side
+                    && s.name == assoc.symbol_name
+                    && s.range.start_line == assoc.symbol_range.start_line
+            })
+            .is_some_and(|s| is_public_api_signature(&s.signature));
+        if is_pub {
+            any_pub = true;
+        }
+        changed.push((
+            is_pub,
+            assoc.symbol_name.as_str(),
+            assoc.symbol_kind,
+            assoc.symbol_range.start_line,
+        ));
+    }
+
+    changed.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.1.cmp(b.1))
+    });
+    let total_changed = changed.len();
+    let top_changed_symbols: Vec<String> = changed
+        .into_iter()
+        .take(4)
+        .map(|(_, name, kind, _)| {
+            let k = match kind {
+                SymbolKind::Function => "fn",
+                SymbolKind::Method => "method",
+                SymbolKind::Class => "class",
+                SymbolKind::Struct => "struct",
+                SymbolKind::Enum => "enum",
+                SymbolKind::Trait => "trait",
+                SymbolKind::Interface => "iface",
+                SymbolKind::TypeAlias => "type",
+                SymbolKind::Module => "mod",
+                SymbolKind::Constant => "const",
+                SymbolKind::Variable => "var",
+            };
+            format!("{k} {name}")
+        })
+        .collect();
+
+    let mut key_imports = Vec::new();
+    for imp in &analysis.imports {
+        let m = imp.module_path.trim();
+        if !m.is_empty() && !key_imports.iter().any(|existing: &String| existing == m) {
+            key_imports.push(m.to_string());
+            if key_imports.len() == 2 {
+                break;
+            }
+        }
+    }
+
+    (any_pub, total_changed, top_changed_symbols, key_imports)
+}
+
+fn is_config_or_migration(path: &RepoPath) -> bool {
+    let raw = String::from_utf8_lossy(path.as_bytes()).to_ascii_lowercase();
+    let name = raw.rsplit('/').next().unwrap_or(&raw);
+    raw.contains("migrations/")
+        || name.ends_with(".sql")
+        || matches!(
+            name,
+            "cargo.toml"
+                | "pyproject.toml"
+                | "package.json"
+                | "tsconfig.json"
+                | "docker-compose.yml"
+                | "dockerfile"
+        )
+        || name.ends_with(".toml")
+}
+
+fn file_dir_key(path: &RepoPath) -> String {
+    let raw = String::from_utf8_lossy(path.as_bytes());
+    match raw.rsplit_once('/') {
+        Some((dir, _)) => dir.to_string(),
+        None => "<root>".to_string(),
+    }
+}
+
+fn rank_hunk_candidates_for_coverage(
+    candidates: &mut Vec<HunkCandidate<'_>>,
+    file_diffs: &BTreeMap<&RepoPath, &ParsedFileDiff>,
+    paired_test_files: &BTreeSet<RepoPath>,
+    changed_sym_counts: &BTreeMap<RepoPath, (usize, bool)>,
+) {
+    let mut buckets: BTreeMap<(EvidencePriority, u8, String), Vec<HunkCandidate<'_>>> =
+        BTreeMap::new();
+    for cand in candidates.drain(..) {
+        let key = (
+            cand.priority,
+            file_content_rank(&cand.file_path),
+            file_dir_key(&cand.file_path),
+        );
+        buckets.entry(key).or_default().push(cand);
+    }
+
+    let mut tier_dirs: BTreeMap<(EvidencePriority, u8), Vec<Vec<HunkCandidate<'_>>>> =
+        BTreeMap::new();
+    for ((prio, tier, _dir), mut list) in buckets {
+        list.sort_by(|a, b| {
+            let impact = |c: &HunkCandidate<'_>| {
+                let fd = file_diffs.get(&c.file_path);
+                let del_or_ren = fd.is_some_and(|f| {
+                    matches!(f.change.status, FileStatus::Deleted | FileStatus::Renamed)
+                });
+                let cfg_or_mig = is_config_or_migration(&c.file_path);
+                let (sym_cnt, is_pub) = changed_sym_counts
+                    .get(&c.file_path)
+                    .copied()
+                    .unwrap_or((0, false));
+                let paired = paired_test_files.contains(&c.file_path);
+                let mag = fd
+                    .map(|f| f.change.additions.unwrap_or(0) + f.change.deletions.unwrap_or(0))
+                    .unwrap_or(0);
+                (del_or_ren, cfg_or_mig, is_pub, paired, sym_cnt, mag)
+            };
+            impact(b)
+                .cmp(&impact(a))
+                .then_with(|| a.file_path.cmp(&b.file_path))
+                .then_with(|| a.hunk_index.cmp(&b.hunk_index))
+        });
+        tier_dirs.entry((prio, tier)).or_default().push(list);
+    }
+
+    for (_tier_key, mut dirs) in tier_dirs {
+        while dirs.iter().any(|d| !d.is_empty()) {
+            for dir_list in &mut dirs {
+                if !dir_list.is_empty() {
+                    candidates.push(dir_list.remove(0));
+                }
+            }
+        }
+    }
+}
+
+fn interleave_symbols_by_file(candidates: &mut Vec<SymbolCandidate>) {
+    let mut by_prio_file: BTreeMap<(EvidencePriority, RepoPath), Vec<SymbolCandidate>> =
+        BTreeMap::new();
+    for cand in candidates.drain(..) {
+        by_prio_file
+            .entry((cand.priority, cand.symbol.file_path.clone()))
+            .or_default()
+            .push(cand);
+    }
+
+    let mut by_prio: BTreeMap<EvidencePriority, Vec<Vec<SymbolCandidate>>> = BTreeMap::new();
+    for ((prio, _file), list) in by_prio_file {
+        by_prio.entry(prio).or_default().push(list);
+    }
+
+    for (_prio, mut file_lists) in by_prio {
+        loop {
+            let mut any = false;
+            for list in &mut file_lists {
+                if !list.is_empty() {
+                    candidates.push(list.remove(0));
+                    any = true;
+                }
+            }
+            if !any {
+                break;
+            }
+        }
+    }
+}
+
+fn file_content_rank(path: &RepoPath) -> u8 {
+    let raw = String::from_utf8_lossy(path.as_bytes());
+    let lower = raw.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    if matches!(
+        file_name,
+        "cargo.lock"
+            | "package-lock.json"
+            | "npm-shrinkwrap.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lockb"
+            | "bun.lock"
+            | "poetry.lock"
+            | "uv.lock"
+            | "pipfile.lock"
+            | "gemfile.lock"
+            | "composer.lock"
+            | "go.sum"
+            | "flake.lock"
+    ) {
+        return 2;
+    }
+    if lower.starts_with("docs/")
+        || file_name.ends_with(".md")
+        || file_name.ends_with(".rst")
+        || file_name.ends_with(".txt")
+        || file_name.ends_with(".adoc")
+    {
+        return 1;
+    }
+    0
 }
 
 fn build_partial_hunk(

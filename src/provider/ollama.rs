@@ -207,8 +207,14 @@ impl OllamaProvider {
         payload.insert("model".to_string(), Value::String(request.model.clone()));
         payload.insert("messages".to_string(), Value::Array(messages));
         payload.insert("stream".to_string(), Value::Bool(true));
+        if let Some(schema) = &request.response_schema {
+            payload.insert("format".to_string(), schema.clone());
+        }
 
         let mut options = Map::new();
+        if let Some(ctx_tokens) = request.context_window_tokens {
+            options.insert("num_ctx".to_string(), Value::from(ctx_tokens));
+        }
         if let Some(max_tokens) = request.max_output_tokens {
             options.insert("num_predict".to_string(), Value::from(max_tokens));
         }

@@ -79,6 +79,9 @@ pub struct PreliminaryBudget {
     pub reserved_output_tokens: u64,
     /// Safety margin tokens reserved out of `max_estimated_input_tokens` (subtracted once).
     pub safety_margin_tokens: u64,
+    /// Estimated prompt envelope overhead (system prompt, rules, evidence ID list, framing)
+    /// reserved once BEFORE context evidence selection.
+    pub prompt_envelope_tokens: u64,
     /// Optional cap on the number of staged files with detailed evidence included.
     pub max_selected_files: Option<usize>,
     /// Optional cap on total selected evidence units across hunks, symbols, imports, and links.
@@ -93,6 +96,7 @@ impl PreliminaryBudget {
             max_serialized_bytes,
             reserved_output_tokens: 0,
             safety_margin_tokens: 0,
+            prompt_envelope_tokens: 0,
             max_selected_files: None,
             max_evidence_units: None,
         }
@@ -109,6 +113,12 @@ impl PreliminaryBudget {
         self
     }
 
+    /// Reserve estimated prompt envelope overhead (system, rules, evidence IDs, framing).
+    pub fn with_prompt_envelope(mut self, prompt_envelope_tokens: u64) -> Self {
+        self.prompt_envelope_tokens = prompt_envelope_tokens;
+        self
+    }
+
     /// Set optional maximum number of selected files and evidence units.
     pub fn with_limits(
         mut self,
@@ -120,13 +130,14 @@ impl PreliminaryBudget {
         self
     }
 
-    /// Signed remaining input-token budget after subtracting reservations exactly once.
+    /// Signed remaining input-token budget after subtracting reservations and prompt envelope once.
     ///
     /// Negative values indicate that reservations already exceed the ceiling.
     pub fn raw_available_input_tokens(&self) -> i128 {
         i128::from(self.max_estimated_input_tokens)
             - i128::from(self.reserved_output_tokens)
             - i128::from(self.safety_margin_tokens)
+            - i128::from(self.prompt_envelope_tokens)
     }
 
     /// Effective non-negative input-token budget (never manufactures capacity).
