@@ -71,6 +71,36 @@ ollama pull qwen2.5-coder:3b
 
 ## Installation
 
+### Release installers (recommended once `v0.2.0` is published)
+
+Both scripts download the matching GitHub Release archive, verify its `.sha256` checksum, and install without administrator privileges.
+
+**Linux (`x86_64-unknown-linux-gnu`):**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Bookinheaven/Commit/main/install.sh | bash
+```
+
+Pin a specific release or install from a downloaded archive:
+
+```bash
+./install.sh --version v0.2.0
+./install.sh --archive commit-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
+```
+
+**Windows (`x86_64-pc-windows-msvc`, PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/Bookinheaven/Commit/main/install.ps1 | iex
+```
+
+Or run locally with options:
+
+```powershell
+.\install.ps1 -Version v0.2.0
+.\install.ps1 -Archive .\commit-v0.2.0-x86_64-pc-windows-msvc.zip
+```
+
 ### Prebuilt release archives (`v0.2.0`)
 
 Download the archive for your platform plus its `.sha256` checksum from [GitHub Releases](https://github.com/Bookinheaven/Commit/releases).
