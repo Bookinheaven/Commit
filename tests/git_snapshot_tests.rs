@@ -344,12 +344,18 @@ fn test_unusual_filenames_and_multiple_statuses() {
     git(repo.path(), &["rm", "to_delete.txt"]);
     git(repo.path(), &["mv", "to_rename.txt", "has space.txt"]);
 
+    // Embedded newlines are forbidden in Windows NTFS filenames (ERROR_INVALID_NAME).
+    #[cfg(unix)]
     let special_names = [
         "café notes.md",
         "-leading-dash.txt",
         "special_[1]!@#$.txt",
         "line1\nline2.txt",
     ];
+    #[cfg(not(unix))]
+    let special_names = ["café notes.md", "-leading-dash.txt", "special_[1]!@#$.txt"];
+
+    let expected_count = 3 + special_names.len();
     for name in special_names {
         fs::write(
             repo.path().join(name),
@@ -361,7 +367,7 @@ fn test_unusual_filenames_and_multiple_statuses() {
 
     let backend = SubprocessGitBackend;
     let snap = backend.capture_snapshot(repo.path()).unwrap();
-    assert_eq!(snap.manifest.entries.len(), 7);
+    assert_eq!(snap.manifest.entries.len(), expected_count);
 
     // Verify fingerprint detects subsequent mutation
     assert!(backend.verify_snapshot_unchanged(&snap).unwrap());
