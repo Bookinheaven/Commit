@@ -873,7 +873,7 @@ fn merge_rejects_unrelated_histories_dirty_wt_unfinished_op_and_drift() {
         .unwrap_err(),
         GitOperationError::DirtyWorkingTree
     ));
-    fs::write(repo.join("README.md"), "initial\n").unwrap();
+    git(&repo, &["checkout", "--", "README.md"]);
 
     // Source branch drift after approval rejected.
     let plan_src = plan_merge(

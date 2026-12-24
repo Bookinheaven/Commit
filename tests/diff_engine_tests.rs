@@ -143,6 +143,8 @@ fn test_multi_file_multi_hunk_and_zero_length_ranges_and_no_newline() {
 fn test_crlf_binary_rename_and_mode_only_changes() {
     let repo = TempRepo::new("crlf_bin_rename_mode");
     init_repo(repo.path());
+    // Disable autocrlf so Git preserves exact CRLF bytes regardless of host defaults (e.g. Windows).
+    git(repo.path(), &["config", "core.autocrlf", "false"]);
 
     fs::write(repo.path().join("crlf.txt"), b"one\r\ntwo\r\n").unwrap();
     fs::write(repo.path().join("old_mod.txt"), b"rename body\n").unwrap();
