@@ -16,7 +16,7 @@ use crate::generation::{
 use crate::policy::{EffectivePolicyInputs, HardSafetyLimits, PolicyPreferences, ResourceProfile};
 use crate::provider::{DEFAULT_OLLAMA_ENDPOINT, validate_loopback_endpoint};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -548,7 +548,7 @@ pub fn save_global_config(
 
     #[cfg(unix)]
     if let Some(parent) = path.parent()
-        && let Ok(df) = File::open(parent)
+        && let Ok(df) = std::fs::File::open(parent)
     {
         let _ = df.sync_all();
     }

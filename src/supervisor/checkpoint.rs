@@ -12,7 +12,7 @@ use crate::policy::ResourceProfile;
 use crate::routing::TaskPurpose;
 use crate::supervisor::lifecycle::{StageOutput, StageState, SupervisorError};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -226,7 +226,7 @@ impl CheckpointStore {
         }
 
         #[cfg(unix)]
-        if let Ok(dir_file) = File::open(&self.base_dir) {
+        if let Ok(dir_file) = std::fs::File::open(&self.base_dir) {
             let _ = dir_file.sync_all();
         }
 

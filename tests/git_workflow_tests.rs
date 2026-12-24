@@ -123,15 +123,13 @@ fn approve(plan: &commit::git_workflow::GitOperationPlan) -> GitOperationApprova
     GitOperationApproval::for_plan(plan, ApprovalSource::InteractiveCli, 1_700_000_000_000)
 }
 
+#[cfg(unix)]
 fn write_executable(path: &Path, content: &str) {
     fs::write(path, content).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(path, perms).unwrap();
-    }
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).unwrap();
 }
 
 fn commit_bin() -> &'static str {
