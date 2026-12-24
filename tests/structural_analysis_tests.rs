@@ -3,7 +3,7 @@ use commit::analysis::{
     SymbolKind, analyze_staged_changes, detect_language,
 };
 use commit::diff::parse_snapshot_diff;
-use commit::git::{GitBackend, RepoPath, SubprocessGitBackend};
+use commit::git::{GitBackend, SubprocessGitBackend};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -494,6 +494,7 @@ fn test_deleted_and_renamed_files_preserve_provenance() {
 #[cfg(unix)]
 #[test]
 fn test_non_utf8_path_language_detection_and_extraction() {
+    use commit::git::RepoPath;
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 

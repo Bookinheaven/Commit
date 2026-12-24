@@ -10,8 +10,8 @@ use commit::config::{
 };
 use commit::context::canonical_path_id;
 use commit::environment::{CommandOutput, ProbeError, SystemProbe};
-use commit::generation::{CommitConvention, EvidenceCatalog};
-use commit::git::{GitBackend, RepoPath, SubprocessGitBackend};
+use commit::generation::CommitConvention;
+use commit::git::{RepoPath, SubprocessGitBackend};
 use commit::policy::{HardSafetyLimits, ResourceProfile};
 use commit::provider::{
     AiProvider, LoadedModel, OllamaProvider, ProviderCapabilities, ProviderError,
@@ -330,6 +330,8 @@ fn test_repo_config_roundtrip_and_non_utf8_evidence_ids_unique() {
 
     #[cfg(unix)]
     {
+        use commit::generation::EvidenceCatalog;
+        use commit::git::GitBackend;
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
         fs::write(
