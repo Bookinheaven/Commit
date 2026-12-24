@@ -1,7 +1,13 @@
 [package]
 name = "commit"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
+description = "Local-first, evidence-grounded AI Git commit assistant and human-approved Git workflow tool"
+license = "MIT"
+repository = "https://github.com/Bookinheaven/Commit"
+readme = "README.md"
+keywords = ["git", "commit", "ollama", "tui", "cli"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 arboard = { version = "3.7", default-features = false }

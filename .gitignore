@@ -1,3 +1,6 @@
 /target
+/dist
 /benchmarks
 /docs
+.DS_Store
+*.swp

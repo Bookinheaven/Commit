@@ -483,9 +483,10 @@ async fn test_cli_snapshot_models_doctor_and_generate_workflows() {
     assert_eq!(ok.exit_code, AppExitCode::Success);
     assert!(ok.stderr.is_empty());
     let ok_v: serde_json::Value = serde_json::from_str(&ok.stdout).unwrap();
+    // M3.8: application-owned deterministic scope resolver strips ungrounded root-file scope `main`.
     assert_eq!(
         ok_v["candidates"][0]["message"]["subject"],
-        "feat(main): return 2 from run"
+        "feat: return 2 from run"
     );
     assert_eq!(ok_v["candidates"][0]["validation"]["status"], "Valid");
     let head_after = Command::new("git")

@@ -7,6 +7,10 @@ Commit reads only your **staged** Git index, enriches diffs with Tree-sitter str
 > **No silent mutations. No cloud fallback. No automatic model downloads.**  
 > Every generated message is marked for human review, and every Git state change requires explicit confirmation.
 
+## Why Commit?
+
+Most AI commit helpers either paste raw diffs into cloud APIs, silently miss staged-vs-unstaged boundaries, let small models invent scopes/details, or run Git commands without asking. **Commit** keeps your code local, reads only the staged Git index, resolves scopes deterministically, validates outputs against grounded evidence, and requires explicit human approval for every Git mutation.
+
 ---
 
 ## Highlights
@@ -67,23 +71,43 @@ ollama pull qwen2.5-coder:3b
 
 ## Installation
 
+### Prebuilt release archives (`v0.2.0`)
+
+Download the archive for your platform plus its `.sha256` checksum from [GitHub Releases](https://github.com/Bookinheaven/Commit/releases).
+
+**Linux (`x86_64-unknown-linux-gnu`):**
+
+```bash
+tar -xzf commit-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
+mkdir -p ~/.local/bin
+install -m 0755 commit-v0.2.0-x86_64-unknown-linux-gnu/commit ~/.local/bin/commit
+export PATH="$HOME/.local/bin:$PATH"
+commit --version
+```
+
+**Windows (`x86_64-pc-windows-msvc`, PowerShell):**
+
+```powershell
+Expand-Archive -Path .\commit-v0.2.0-x86_64-pc-windows-msvc.zip -DestinationPath .\commit-v0.2.0
+New-Item -ItemType Directory -Force -Path "$env:LOCALAPPDATA\Programs\Commit" | Out-Null
+Copy-Item .\commit-v0.2.0\commit.exe "$env:LOCALAPPDATA\Programs\Commit\commit.exe" -Force
+# Add "$env:LOCALAPPDATA\Programs\Commit" to your User PATH, then restart PowerShell:
+commit.exe --version
+```
+
 ### From source
 
 ```bash
 cargo install --path . --locked
 ```
 
-Cargo installs the binary to `~/.cargo/bin/commit`. Ensure `~/.cargo/bin` is on your `PATH`:
-
-```bash
-export PATH="$HOME/.cargo/bin:$PATH"
-```
+Cargo installs the binary to `~/.cargo/bin/commit` (or `%USERPROFILE%\.cargo\bin\commit.exe` on Windows). Ensure that directory is on your `PATH`.
 
 To build without installing globally:
 
 ```bash
 cargo build --release
-# Binary: target/release/commit
+# Binary: target/release/commit (or target/release/commit.exe on Windows)
 ```
 
 To update an existing Cargo-managed installation from this checkout:
@@ -101,7 +125,7 @@ commit config init
 ```
 
 <details>
-<summary><strong>Upgrading from the legacy Python version</strong></summary>
+<summary><strong>Upgrading from the legacy Python version (`v0.1.0`)</strong></summary>
 
 The Rust executable is also named `commit`. Remove or disable any legacy Python launcher first so `PATH` resolves to `~/.cargo/bin/commit`.
 
@@ -280,13 +304,48 @@ commit config show --format json
 
 ---
 
+## Supported Platforms
+
+| Platform / Target | Archive | Status for `v0.2.0` |
+|---|---|---|
+| **Linux `x86_64` (`x86_64-unknown-linux-gnu`)** | `.tar.gz` | Verified locally (build, tests, release archive, checksum, smoke tests) |
+| **Windows `x86_64` (`x86_64-pc-windows-msvc`)** | `.zip` (`commit.exe`) | Native `windows-latest` CI/release workflow configured; awaiting first CI run verification |
+
+*ARM64 and macOS release targets are not included in `v0.2.0`.*
+
+## Troubleshooting
+
+- **`commit` runs the old Python version:** Check `type -a commit` and remove/disable the legacy launcher or adjust `PATH` so `~/.cargo/bin` comes first.
+- **`Ollama unavailable`:** Confirm Ollama is running locally on loopback (`http://127.0.0.1:11434`) via `ollama list` and `commit doctor`.
+- **Large diff truncates or triggers `NeedsRevision`:** Re-run with `--strategy hierarchical` or `--profile quality`, or press `r` in `commit tui` to revise with feedback.
+- **CPU thermal pause during generation:** Commit pauses automatically at `95.0°C` and resumes once cooled to `<= 85.0°C`. Let the machine cool, switch to a smaller model, or use `--profile simple`.
+- **Incompatible legacy `config.toml`:** Back up `~/.config/commit/config.toml` and run `commit config init`.
+
+## Contributing & Reporting Issues
+
+Report bugs or feature requests on [GitHub Issues](https://github.com/Bookinheaven/Commit/issues). Before submitting a pull request, run the development checks below. Please do not include private diffs, tokens, or secrets in issue reports.
+
+## License
+
+Licensed under the [MIT License](LICENSE). Copyright (c) 2026 BurnKnuckle.
+
+---
+
 ## Development
 
 ```bash
 cargo fmt --check
-cargo check --all-targets
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo check --locked --all-targets
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
+```
+
+Tests are organized into six deterministic layers (Unit, Component Integration, Git Integration, Generation Contracts, TUI, and End-to-End Journeys) with no Ollama server or model downloads required. GitHub Actions CI runs every layer on both Linux `x86_64` and Windows `x86_64` MSVC on pushes, pull requests, and manual dispatches.
+
+Optional live-Ollama smoke tests are explicitly opt-in (`#[ignore]`):
+
+```bash
+cargo test --locked -- --ignored
 ```
 
 Run reproducible benchmark validation checks (synthetic fixtures only, no model downloads):
