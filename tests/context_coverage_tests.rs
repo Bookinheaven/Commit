@@ -8,7 +8,7 @@ use commit::context::{
 };
 use commit::diff::parse_snapshot_diff;
 use commit::generation::{
-    CommitConventionRules, EvidenceCatalog, GenerationOptions, build_generation_prompt,
+    CommitConventionRules, GenerationOptions, build_generation_prompt,
     estimate_prompt_envelope_tokens,
 };
 use commit::git::{GitBackend, SubprocessGitBackend};
@@ -251,6 +251,7 @@ fn test_large_47_file_change_preserves_coverage_diversity_ast_and_full_budget() 
 #[cfg(unix)]
 #[test]
 fn test_non_utf8_paths_have_unique_catalog_ids_across_manifest() {
+    use commit::generation::EvidenceCatalog;
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
 
