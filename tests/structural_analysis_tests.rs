@@ -1,6 +1,6 @@
 use commit::analysis::{
     Confidence, EvidenceCategory, Language, ParserStatus, RelationshipReason, SourceSide,
-    SymbolKind, analyze_staged_changes, detect_language,
+    SymbolKind, analyze_staged_changes,
 };
 use commit::diff::parse_snapshot_diff;
 use commit::git::{GitBackend, SubprocessGitBackend};
@@ -494,6 +494,7 @@ fn test_deleted_and_renamed_files_preserve_provenance() {
 #[cfg(unix)]
 #[test]
 fn test_non_utf8_path_language_detection_and_extraction() {
+    use commit::analysis::detect_language;
     use commit::git::RepoPath;
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
