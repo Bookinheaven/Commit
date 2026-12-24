@@ -35,6 +35,15 @@ use tokio_util::sync::CancellationToken;
 /// Default bounded capacity for the supervisor event stream.
 pub const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 128;
 
+/// Default periodic interval for lightweight CPU thermal checks during active inference.
+pub const DEFAULT_ACTIVE_THERMAL_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Default maximum wait for CPU cooldown before leaving the operation cleanly `Paused`.
+pub const DEFAULT_THERMAL_COOLDOWN_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Default maximum number of thermal pause-and-resume cycles allowed per stage.
+pub const DEFAULT_MAX_THERMAL_PAUSES_PER_STAGE: usize = 5;
+
 /// Inputs supplied to a [`StageRequestFactory`] to build one stage's request.
 pub struct StageRequestContext<'a> {
     pub stage: &'a RouteStage,
@@ -215,6 +224,9 @@ where
     monitor: ResourceMonitor<S>,
     checkpoints: Option<CheckpointStore>,
     config: SupervisorConfig,
+    thermal_poll_interval: Duration,
+    thermal_cooldown_timeout: Duration,
+    max_thermal_pauses_per_stage: usize,
 }
 
 impl<G, P, S> ExecutionSupervisor<G, P, S>
@@ -236,7 +248,28 @@ where
             monitor,
             checkpoints,
             config,
+            thermal_poll_interval: DEFAULT_ACTIVE_THERMAL_POLL_INTERVAL,
+            thermal_cooldown_timeout: DEFAULT_THERMAL_COOLDOWN_TIMEOUT,
+            max_thermal_pauses_per_stage: DEFAULT_MAX_THERMAL_PAUSES_PER_STAGE,
         }
+    }
+
+    /// Override the periodic CPU thermal check interval used during active stage inference.
+    pub fn with_thermal_poll_interval(mut self, interval: Duration) -> Self {
+        self.thermal_poll_interval = interval.max(Duration::from_millis(10));
+        self
+    }
+
+    /// Override the maximum wait duration for a single thermal cooldown pause.
+    pub fn with_thermal_cooldown_timeout(mut self, timeout: Duration) -> Self {
+        self.thermal_cooldown_timeout = timeout.max(Duration::from_millis(20));
+        self
+    }
+
+    /// Override the maximum number of thermal pause-and-resume cycles permitted per stage.
+    pub fn with_max_thermal_pauses(mut self, max_pauses: usize) -> Self {
+        self.max_thermal_pauses_per_stage = max_pauses;
+        self
     }
 
     pub fn checkpoint_store(&self) -> Option<&CheckpointStore> {
@@ -291,8 +324,18 @@ where
             .monitor
             .assess_environment(Some(&self.provider), &op_cancel)
             .await;
-        let preliminary_policy =
-            evaluate_preliminary_policy(&self.config.policy_inputs, &assessment, now);
+        let preliminary_policy = crate::policy::evaluate_preliminary_policy_for_model(
+            &self.config.policy_inputs,
+            &assessment,
+            self.config.routing_preferences.pinned_model.as_deref(),
+            now,
+        );
+        if preliminary_policy.pressure_level == crate::policy::ResourcePressureLevel::Critical {
+            let detail = preliminary_policy.reasons.join("; ");
+            return Err(SupervisorError::Context(format!(
+                "rejected due to critical resource pressure: {detail}"
+            )));
+        }
 
         transition_op(
             &mut state,
@@ -561,8 +604,18 @@ where
             .monitor
             .assess_environment(Some(&self.provider), &op_cancel)
             .await;
-        let preliminary_policy =
-            evaluate_preliminary_policy(&self.config.policy_inputs, &assessment, now);
+        let preliminary_policy = crate::policy::evaluate_preliminary_policy_for_model(
+            &self.config.policy_inputs,
+            &assessment,
+            self.config.routing_preferences.pinned_model.as_deref(),
+            now,
+        );
+        if preliminary_policy.pressure_level == crate::policy::ResourcePressureLevel::Critical {
+            let detail = preliminary_policy.reasons.join("; ");
+            return Err(SupervisorError::Context(format!(
+                "rejected due to critical resource pressure: {detail}"
+            )));
+        }
         let parsed_diff =
             parse_snapshot_diff(&snapshot).map_err(|e| SupervisorError::Diff(e.to_string()))?;
         let analysis = analyze_staged_changes(&self.git, &snapshot, &parsed_diff);
@@ -1081,60 +1134,284 @@ where
                 }
             }
 
-            // 6. Reassess live runtime resources & re-evaluate final execution policy before stage.
-            let fresh_assess = self
-                .monitor
-                .assess_environment(Some(&self.provider), &op_cancel)
-                .await;
-            let current_policy = match Self::reassess_stage_policy(
-                stage,
-                &prepared.context_package,
-                &fresh_assess,
-                &self.config,
-                now,
-            ) {
-                Ok((pol, notes)) => {
-                    diagnostics.extend(notes.clone());
-                    checkpoint.policy_notes.extend(notes);
-                    emit_event(
-                        events,
+            let cpu_temp_stop_c = self.config.policy_inputs.hard_limits.cpu_temp_stop_c;
+            let cpu_temp_resume_c = self
+                .config
+                .policy_inputs
+                .hard_limits
+                .cpu_temp_warn_c
+                .min(cpu_temp_stop_c - 5.0);
+            let mut thermal_pause_count: usize = 0;
+
+            let (output, stage_paused_result) = 'stage_attempt: loop {
+                // 6. Reassess live runtime resources & re-evaluate final execution policy before stage.
+                let fresh_assess = self
+                    .monitor
+                    .assess_environment(Some(&self.provider), &op_cancel)
+                    .await;
+                let current_policy = match Self::reassess_stage_policy(
+                    stage,
+                    &prepared.context_package,
+                    &fresh_assess,
+                    &self.config,
+                    now,
+                ) {
+                    Ok((pol, notes)) => {
+                        diagnostics.extend(notes.clone());
+                        checkpoint.policy_notes.extend(notes);
+                        emit_event(
+                            events,
+                            &op_id,
+                            now,
+                            Some(stage.stage_id),
+                            OperationEventKind::PolicyReevaluated {
+                                stage_id: stage.stage_id,
+                                disposition: format!("{:?}", pol.disposition),
+                                warnings: pol.warnings.clone(),
+                                reasons: pol.reasons.clone(),
+                            },
+                        );
+                        pol
+                    }
+                    Err((kind, reason)) => {
+                        diagnostics.push(reason.clone());
+                        let _ = transition_stage(
+                            stage_states,
+                            stage,
+                            StageState::Failed,
+                            &op_id,
+                            now,
+                            &reason,
+                            events,
+                        );
+                        mark_remaining_skipped(
+                            stage_states,
+                            &plan.stages,
+                            stage.stage_id,
+                            &op_id,
+                            now,
+                            events,
+                        );
+                        let _ = transition_op(
+                            &mut prepared.state,
+                            OperationState::Failed,
+                            &op_id,
+                            now,
+                            &reason,
+                            events,
+                        );
+                        let retained = self.persist_active_checkpoint(
+                            checkpoint,
+                            stage_states,
+                            &completed_stages,
+                            Some(stage.stage_id),
+                            None,
+                            CheckpointStatus::Paused,
+                            now,
+                        );
+                        break 'stage_attempt (
+                            None,
+                            Some(ExecutionResult {
+                                operation_id: op_id.clone(),
+                                final_state: OperationState::Failed,
+                                failure_kind: Some(kind),
+                                message: Some(reason),
+                                completed_stages: completed_stages.clone(),
+                                stage_states: to_vec_states(stage_states),
+                                failed_stage_id: Some(stage.stage_id),
+                                partial_output: None,
+                                checkpoint_retained: retained,
+                                diagnostics: diagnostics.clone(),
+                            }),
+                        );
+                    }
+                };
+
+                // 7. Build provider request via caller-supplied factory (no commit prompt logic here).
+                let req_ctx = StageRequestContext {
+                    stage,
+                    context_package: &prepared.context_package,
+                    completed_stages: &completed_stages,
+                    requirements: &stage.requirements,
+                    final_policy: &current_policy,
+                };
+                let request = match request_factory.build_request(&req_ctx) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let _ = transition_stage(
+                            stage_states,
+                            stage,
+                            StageState::Failed,
+                            &op_id,
+                            now,
+                            &msg,
+                            events,
+                        );
+                        mark_remaining_skipped(
+                            stage_states,
+                            &plan.stages,
+                            stage.stage_id,
+                            &op_id,
+                            now,
+                            events,
+                        );
+                        let _ = transition_op(
+                            &mut prepared.state,
+                            OperationState::Failed,
+                            &op_id,
+                            now,
+                            &msg,
+                            events,
+                        );
+                        let retained = self.persist_active_checkpoint(
+                            checkpoint,
+                            stage_states,
+                            &completed_stages,
+                            Some(stage.stage_id),
+                            None,
+                            CheckpointStatus::Interrupted,
+                            now,
+                        );
+                        break 'stage_attempt (
+                            None,
+                            Some(ExecutionResult {
+                                operation_id: op_id.clone(),
+                                final_state: OperationState::Failed,
+                                failure_kind: Some(ExecutionFailureKind::Failed),
+                                message: Some(msg),
+                                completed_stages: completed_stages.clone(),
+                                stage_states: to_vec_states(stage_states),
+                                failed_stage_id: Some(stage.stage_id),
+                                partial_output: None,
+                                checkpoint_retained: retained,
+                                diagnostics: diagnostics.clone(),
+                            }),
+                        );
+                    }
+                };
+
+                // 8. Transition stage to Running & persist Interrupted checkpoint for crash recovery.
+                let _ = transition_stage(
+                    stage_states,
+                    stage,
+                    StageState::Running,
+                    &op_id,
+                    now,
+                    "dispatching provider request",
+                    events,
+                );
+                self.persist_active_checkpoint(
+                    checkpoint,
+                    stage_states,
+                    &completed_stages,
+                    Some(stage.stage_id),
+                    Some(stage.stage_id),
+                    CheckpointStatus::Interrupted,
+                    now,
+                );
+
+                let stage_cancel = op_cancel.child_token();
+                controls.set_active_stage_token(stage.stage_id, stage_cancel.clone());
+                let stage_id = stage.stage_id;
+                let op_id_for_ev = op_id.clone();
+                let ev_sender = events.cloned();
+
+                let mut thermal_interval = tokio::time::interval(self.thermal_poll_interval);
+                thermal_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                // Step 6 already evaluated temperature; wait one poll interval before the first mid-stream check.
+                thermal_interval.tick().await;
+                let mut thermal_pause_trigger: Option<(f64, String)> = None;
+                let mut missing_temp_warned = false;
+                let mut stream_fut = std::pin::pin!(self.provider.stream_chat(
+                    &request,
+                    &stage_cancel,
+                    move |ev| {
+                        if let Some(tx) = &ev_sender {
+                            let _ = tx.try_send(OperationEvent {
+                                operation_id: op_id_for_ev.clone(),
+                                timestamp: SystemTime::now(),
+                                stage_id: Some(stage_id),
+                                kind: OperationEventKind::Provider {
+                                    stage_id,
+                                    event: Box::new(ev),
+                                },
+                            });
+                        }
+                    }
+                ));
+
+                let provider_result = loop {
+                    tokio::select! {
+                        biased;
+                        _ = tokio::time::sleep_until(overall_deadline) => {
+                            stage_cancel.cancel();
+                            break Err(crate::provider::ProviderError::simple(
+                                ProviderErrorKind::RequestTimeout,
+                                "overall execution deadline exceeded during active stage",
+                            ));
+                        }
+                        _ = thermal_interval.tick() => {
+                            let obs = self.monitor.sample_cpu_temperature();
+                            if let Some(temp_c) = obs.value {
+                                if temp_c >= cpu_temp_stop_c {
+                                    let src = obs
+                                        .source
+                                        .unwrap_or_else(|| "unknown sensor".to_string());
+                                    stage_cancel.cancel();
+                                    thermal_pause_trigger = Some((temp_c, src));
+                                    break Err(crate::provider::ProviderError::simple(
+                                        ProviderErrorKind::Cancelled,
+                                        format!(
+                                            "thermal pause triggered at {temp_c:.1}C ({cpu_temp_stop_c:.1}C stop threshold)"
+                                        ),
+                                    ));
+                                }
+                            } else if !missing_temp_warned {
+                                missing_temp_warned = true;
+                                diagnostics.push(
+                                    "active thermal monitoring unavailable: CPU temperature sensor reading missing; continuing with pre-stage policy limits"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        res = &mut stream_fut => break res,
+                    }
+                };
+                controls.clear_active_stage_token();
+
+                if let Some((hit_temp_c, sensor_src)) = thermal_pause_trigger {
+                    thermal_pause_count += 1;
+                    let pause_msg = format!(
+                        "Thermal pause ({thermal_pause_count}/{}): CPU at {hit_temp_c:.1}C ({sensor_src}, stop={cpu_temp_stop_c:.1}C) — waiting to cool to <= {cpu_temp_resume_c:.1}C",
+                        self.max_thermal_pauses_per_stage
+                    );
+                    diagnostics.push(format!(
+                        "{pause_msg}; provider stream cancelled (best-effort server abort) and stage will restart cleanly after cooldown"
+                    ));
+                    let _ = transition_op(
+                        &mut prepared.state,
+                        OperationState::Pausing,
                         &op_id,
                         now,
-                        Some(stage.stage_id),
-                        OperationEventKind::PolicyReevaluated {
-                            stage_id: stage.stage_id,
-                            disposition: format!("{:?}", pol.disposition),
-                            warnings: pol.warnings.clone(),
-                            reasons: pol.reasons.clone(),
-                        },
+                        &pause_msg,
+                        events,
                     );
-                    pol
-                }
-                Err((kind, reason)) => {
-                    diagnostics.push(reason.clone());
                     let _ = transition_stage(
                         stage_states,
                         stage,
-                        StageState::Failed,
+                        StageState::RestartRequired,
                         &op_id,
                         now,
-                        &reason,
-                        events,
-                    );
-                    mark_remaining_skipped(
-                        stage_states,
-                        &plan.stages,
-                        stage.stage_id,
-                        &op_id,
-                        now,
+                        "paused for CPU thermal cooldown; stage will restart after cooling",
                         events,
                     );
                     let _ = transition_op(
                         &mut prepared.state,
-                        OperationState::Failed,
+                        OperationState::Paused,
                         &op_id,
                         now,
-                        &reason,
+                        &pause_msg,
                         events,
                     );
                     let retained = self.persist_active_checkpoint(
@@ -1142,136 +1419,254 @@ where
                         stage_states,
                         &completed_stages,
                         Some(stage.stage_id),
-                        None,
+                        Some(stage.stage_id),
                         CheckpointStatus::Paused,
                         now,
                     );
-                    return ExecutionResult {
-                        operation_id: op_id,
-                        final_state: OperationState::Failed,
-                        failure_kind: Some(kind),
-                        message: Some(reason),
-                        completed_stages,
-                        stage_states: to_vec_states(stage_states),
-                        failed_stage_id: Some(stage.stage_id),
-                        partial_output: None,
-                        checkpoint_retained: retained,
-                        diagnostics,
-                    };
-                }
-            };
 
-            // 7. Build provider request via caller-supplied factory (no commit prompt logic here).
-            let req_ctx = StageRequestContext {
-                stage,
-                context_package: &prepared.context_package,
-                completed_stages: &completed_stages,
-                requirements: &stage.requirements,
-                final_policy: &current_policy,
-            };
-            let request = match request_factory.build_request(&req_ctx) {
-                Ok(r) => r,
-                Err(err) => {
-                    let msg = err.to_string();
-                    let _ = transition_stage(
-                        stage_states,
-                        stage,
-                        StageState::Failed,
-                        &op_id,
-                        now,
-                        &msg,
-                        events,
-                    );
-                    mark_remaining_skipped(
-                        stage_states,
-                        &plan.stages,
-                        stage.stage_id,
-                        &op_id,
-                        now,
-                        events,
-                    );
-                    let _ = transition_op(
-                        &mut prepared.state,
-                        OperationState::Failed,
-                        &op_id,
-                        now,
-                        &msg,
-                        events,
-                    );
-                    let retained = self.persist_active_checkpoint(
-                        checkpoint,
-                        stage_states,
-                        &completed_stages,
-                        Some(stage.stage_id),
-                        None,
-                        CheckpointStatus::Interrupted,
-                        now,
-                    );
-                    return ExecutionResult {
-                        operation_id: op_id,
-                        final_state: OperationState::Failed,
-                        failure_kind: Some(ExecutionFailureKind::Failed),
-                        message: Some(msg),
-                        completed_stages,
-                        stage_states: to_vec_states(stage_states),
-                        failed_stage_id: Some(stage.stage_id),
-                        partial_output: None,
-                        checkpoint_retained: retained,
-                        diagnostics,
-                    };
-                }
-            };
-
-            // 8. Transition stage to Running & persist Interrupted checkpoint for crash recovery.
-            let _ = transition_stage(
-                stage_states,
-                stage,
-                StageState::Running,
-                &op_id,
-                now,
-                "dispatching provider request",
-                events,
-            );
-            self.persist_active_checkpoint(
-                checkpoint,
-                stage_states,
-                &completed_stages,
-                Some(stage.stage_id),
-                Some(stage.stage_id),
-                CheckpointStatus::Interrupted,
-                now,
-            );
-
-            let stage_cancel = op_cancel.child_token();
-            controls.set_active_stage_token(stage.stage_id, stage_cancel.clone());
-            let stage_id = stage.stage_id;
-            let op_id_for_ev = op_id.clone();
-            let ev_sender = events.cloned();
-
-            let provider_result = tokio::select! {
-                biased;
-                _ = tokio::time::sleep_until(overall_deadline) => {
-                    stage_cancel.cancel();
-                    Err(crate::provider::ProviderError::simple(
-                        ProviderErrorKind::RequestTimeout,
-                        "overall execution deadline exceeded during active stage",
-                    ))
-                }
-                res = self.provider.stream_chat(&request, &stage_cancel, move |ev| {
-                    if let Some(tx) = &ev_sender {
-                        let _ = tx.try_send(OperationEvent {
-                            operation_id: op_id_for_ev.clone(),
-                            timestamp: SystemTime::now(),
-                            stage_id: Some(stage_id),
-                            kind: OperationEventKind::Provider {
-                                stage_id,
-                                event: Box::new(ev),
-                            },
-                        });
+                    if thermal_pause_count > self.max_thermal_pauses_per_stage {
+                        let msg = format!(
+                            "paused after exceeding maximum thermal pause cycles ({}) for stage #{}: CPU reached {hit_temp_c:.1}C ({sensor_src}, stop={cpu_temp_stop_c:.1}C); checkpoint retained",
+                            self.max_thermal_pauses_per_stage, stage.stage_id
+                        );
+                        diagnostics.push(msg.clone());
+                        break 'stage_attempt (
+                            None,
+                            Some(ExecutionResult {
+                                operation_id: op_id.clone(),
+                                final_state: OperationState::Paused,
+                                failure_kind: Some(ExecutionFailureKind::PolicyRejected),
+                                message: Some(msg),
+                                completed_stages: completed_stages.clone(),
+                                stage_states: to_vec_states(stage_states),
+                                failed_stage_id: Some(stage.stage_id),
+                                partial_output: None,
+                                checkpoint_retained: retained,
+                                diagnostics: diagnostics.clone(),
+                            }),
+                        );
                     }
-                }) => res,
+
+                    // Wait for CPU cooldown to <= cpu_temp_resume_c, honoring cancel & deadlines.
+                    let cooldown_deadline = (tokio::time::Instant::now()
+                        + self.thermal_cooldown_timeout)
+                        .min(overall_deadline);
+                    let mut cool_interval = tokio::time::interval(self.thermal_poll_interval);
+                    cool_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    cool_interval.tick().await;
+
+                    let cooldown_outcome = loop {
+                        tokio::select! {
+                            biased;
+                            _ = op_cancel.cancelled() => break Err(true),
+                            _ = tokio::time::sleep_until(cooldown_deadline) => break Err(false),
+                            _ = cool_interval.tick() => {
+                                let obs = self.monitor.sample_cpu_temperature();
+                                if let Some(temp_c) = obs.value {
+                                    if temp_c <= cpu_temp_resume_c {
+                                        break Ok(temp_c);
+                                    }
+                                    emit_event(
+                                        events,
+                                        &op_id,
+                                        now,
+                                        Some(stage.stage_id),
+                                        OperationEventKind::OperationStateChanged {
+                                            from: OperationState::Paused,
+                                            to: OperationState::Paused,
+                                            detail: format!(
+                                                "Thermal pause ({thermal_pause_count}/{}): CPU at {temp_c:.1}C — waiting to cool to <= {cpu_temp_resume_c:.1}C",
+                                                self.max_thermal_pauses_per_stage
+                                            ),
+                                        },
+                                    );
+                                } else {
+                                    emit_event(
+                                        events,
+                                        &op_id,
+                                        now,
+                                        Some(stage.stage_id),
+                                        OperationEventKind::OperationStateChanged {
+                                            from: OperationState::Paused,
+                                            to: OperationState::Paused,
+                                            detail: format!(
+                                                "Thermal pause ({thermal_pause_count}/{}): waiting for readable CPU sensor <= {cpu_temp_resume_c:.1}C",
+                                                self.max_thermal_pauses_per_stage
+                                            ),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    };
+
+                    match cooldown_outcome {
+                        Ok(cooled_temp_c) => {
+                            // Verify staged Git snapshot stayed intact during cooldown.
+                            match self.git.verify_snapshot_unchanged(&prepared.snapshot) {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    break 'stage_attempt (
+                                        None,
+                                        Some(self.handle_invalidation(
+                                            prepared,
+                                            checkpoint,
+                                            stage_states,
+                                            completed_stages.clone(),
+                                            Some(stage.stage_id),
+                                            "staged index, HEAD, or repository identity changed during thermal pause",
+                                            diagnostics.clone(),
+                                            events,
+                                            now,
+                                        )),
+                                    );
+                                }
+                                Err(err) => {
+                                    let msg = format!(
+                                        "failed to verify snapshot after thermal pause: {err}"
+                                    );
+                                    break 'stage_attempt (
+                                        None,
+                                        Some(ExecutionResult {
+                                            operation_id: op_id.clone(),
+                                            final_state: OperationState::Paused,
+                                            failure_kind: Some(ExecutionFailureKind::SnapshotError),
+                                            message: Some(msg),
+                                            completed_stages: completed_stages.clone(),
+                                            stage_states: to_vec_states(stage_states),
+                                            failed_stage_id: Some(stage.stage_id),
+                                            partial_output: None,
+                                            checkpoint_retained: retained,
+                                            diagnostics: diagnostics.clone(),
+                                        }),
+                                    );
+                                }
+                            }
+                            let resume_msg = format!(
+                                "CPU cooled to {cooled_temp_c:.1}C (<= {cpu_temp_resume_c:.1}C) — restarting stage #{}",
+                                stage.stage_id
+                            );
+                            diagnostics.push(resume_msg.clone());
+                            emit_event(
+                                events,
+                                &op_id,
+                                now,
+                                Some(stage.stage_id),
+                                OperationEventKind::Resumed {
+                                    pending_stage_id: Some(stage.stage_id),
+                                },
+                            );
+                            let _ = transition_op(
+                                &mut prepared.state,
+                                OperationState::Resuming,
+                                &op_id,
+                                now,
+                                &resume_msg,
+                                events,
+                            );
+                            let _ = transition_op(
+                                &mut prepared.state,
+                                OperationState::Executing,
+                                &op_id,
+                                now,
+                                &resume_msg,
+                                events,
+                            );
+                            continue 'stage_attempt;
+                        }
+                        Err(true) => {
+                            let _ = transition_op(
+                                &mut prepared.state,
+                                OperationState::Cancelling,
+                                &op_id,
+                                now,
+                                "cancelled during thermal cooldown pause",
+                                events,
+                            );
+                            let _ = transition_stage(
+                                stage_states,
+                                stage,
+                                StageState::Cancelled,
+                                &op_id,
+                                now,
+                                "cancelled during thermal cooldown pause",
+                                events,
+                            );
+                            mark_remaining_skipped(
+                                stage_states,
+                                &plan.stages,
+                                stage.stage_id,
+                                &op_id,
+                                now,
+                                events,
+                            );
+                            let _ = transition_op(
+                                &mut prepared.state,
+                                OperationState::Cancelled,
+                                &op_id,
+                                now,
+                                "cancelled",
+                                events,
+                            );
+                            let c_retained = self.persist_terminal_checkpoint(
+                                checkpoint,
+                                stage_states,
+                                &completed_stages,
+                                CheckpointStatus::Cancelled,
+                                now,
+                            );
+                            break 'stage_attempt (
+                                None,
+                                Some(ExecutionResult {
+                                    operation_id: op_id.clone(),
+                                    final_state: OperationState::Cancelled,
+                                    failure_kind: Some(ExecutionFailureKind::Cancelled),
+                                    message: Some(
+                                        "operation cancelled during thermal cooldown pause"
+                                            .to_string(),
+                                    ),
+                                    completed_stages: completed_stages.clone(),
+                                    stage_states: to_vec_states(stage_states),
+                                    failed_stage_id: Some(stage.stage_id),
+                                    partial_output: None,
+                                    checkpoint_retained: c_retained,
+                                    diagnostics: diagnostics.clone(),
+                                }),
+                            );
+                        }
+                        Err(false) => {
+                            let msg = format!(
+                                "paused during stage #{}: CPU reached {hit_temp_c:.1}C ({sensor_src}, stop={cpu_temp_stop_c:.1}C) and did not cool to <= {cpu_temp_resume_c:.1}C before cooldown timeout ({}s); checkpoint retained",
+                                stage.stage_id,
+                                self.thermal_cooldown_timeout.as_secs()
+                            );
+                            diagnostics.push(msg.clone());
+                            break 'stage_attempt (
+                                None,
+                                Some(ExecutionResult {
+                                    operation_id: op_id.clone(),
+                                    final_state: OperationState::Paused,
+                                    failure_kind: Some(ExecutionFailureKind::PolicyRejected),
+                                    message: Some(msg),
+                                    completed_stages: completed_stages.clone(),
+                                    stage_states: to_vec_states(stage_states),
+                                    failed_stage_id: Some(stage.stage_id),
+                                    partial_output: None,
+                                    checkpoint_retained: retained,
+                                    diagnostics: diagnostics.clone(),
+                                }),
+                            );
+                        }
+                    }
+                }
+
+                break 'stage_attempt (Some(provider_result), None);
             };
-            controls.clear_active_stage_token();
+
+            if let Some(early_res) = stage_paused_result {
+                return early_res;
+            }
+            let provider_result = output.expect("provider_result present when no early return");
 
             match provider_result {
                 Ok(resp) => {

@@ -210,6 +210,9 @@ impl OllamaProvider {
         if let Some(schema) = &request.response_schema {
             payload.insert("format".to_string(), schema.clone());
         }
+        if let Some(think_enabled) = request.thinking_mode {
+            payload.insert("think".to_string(), Value::Bool(think_enabled));
+        }
 
         let mut options = Map::new();
         if let Some(ctx_tokens) = request.context_window_tokens {

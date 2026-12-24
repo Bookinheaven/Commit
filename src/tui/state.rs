@@ -22,6 +22,10 @@ pub enum TuiScreen {
     Generating,
     ConfirmCancel,
     Review,
+    RegenerateFeedback,
+    GitPreview,
+    GitPushConfirm,
+    GitResult,
     Paused,
     Error,
     Help,
@@ -257,6 +261,20 @@ pub struct TuiState {
     pub partial_output: Option<String>,
     pub checkpoint_retained: bool,
     pub banner: Option<StatusBanner>,
+
+    // Feedback-guided regeneration state (scoped to the current session).
+    pub feedback_target_candidate_id: Option<String>,
+    pub feedback_target_index: Option<usize>,
+    pub feedback_target_subject: Option<String>,
+    pub feedback_input: String,
+    pub feedback_cursor_char: usize,
+    pub pending_revision: bool,
+
+    // Human-approved Git workflow state (never executes automatically).
+    pub git_pending_plan: Option<crate::git_workflow::GitOperationPlan>,
+    pub git_preview: Option<crate::git_workflow::GitOperationPreview>,
+    pub git_last_result: Option<crate::git_workflow::GitOperationResult>,
+    pub git_push_after_commit: bool,
 }
 
 impl TuiState {
@@ -310,6 +328,16 @@ impl TuiState {
             partial_output: None,
             checkpoint_retained: false,
             banner: None,
+            feedback_target_candidate_id: None,
+            feedback_target_index: None,
+            feedback_target_subject: None,
+            feedback_input: String::new(),
+            feedback_cursor_char: 0,
+            pending_revision: false,
+            git_pending_plan: None,
+            git_preview: None,
+            git_last_result: None,
+            git_push_after_commit: false,
         }
     }
 
@@ -533,7 +561,18 @@ impl TuiState {
         match event.kind {
             OperationEventKind::OperationStateChanged { to, detail, .. } => {
                 self.operation_state = to;
-                self.current_phase = phase_label(to).to_string();
+                if matches!(
+                    to,
+                    OperationState::Pausing | OperationState::Paused | OperationState::Resuming
+                ) && !detail.is_empty()
+                {
+                    self.current_phase = detail.clone();
+                    if to == OperationState::Resuming {
+                        self.streaming_preview.clear();
+                    }
+                } else {
+                    self.current_phase = phase_label(to).to_string();
+                }
                 if matches!(to, OperationState::Cancelling | OperationState::Cancelled) {
                     self.cancel_requested = true;
                 }
@@ -595,21 +634,52 @@ impl TuiState {
 
         match result.final_state {
             OperationState::Completed if !result.candidates.is_empty() => {
-                self.candidates = result.candidates.clone();
-                self.candidate_cursor = 0;
-                self.candidate_scroll = 0;
-                self.show_candidate_detail = true;
-                self.current_phase = "Candidate review".to_string();
-                self.screen = TuiScreen::Review;
-                self.set_banner(
-                    BannerKind::Success,
-                    format!(
-                        "Generated {} candidate(s). Human review required.",
-                        self.candidates.len()
-                    ),
-                );
+                if self.pending_revision && !self.candidates.is_empty() {
+                    let start_idx = self.candidates.len();
+                    for mut cand in result.candidates.clone() {
+                        // Ensure revised candidate IDs stay unique across repeated regenerations.
+                        if self
+                            .candidates
+                            .iter()
+                            .any(|existing| existing.candidate_id == cand.candidate_id)
+                        {
+                            cand.candidate_id =
+                                format!("{}-v{}", cand.candidate_id, self.candidates.len() + 1);
+                        }
+                        self.candidates.push(cand);
+                    }
+                    self.candidate_cursor = start_idx;
+                    self.candidate_scroll = 0;
+                    self.show_candidate_detail = true;
+                    self.current_phase = "Candidate review".to_string();
+                    self.screen = TuiScreen::Review;
+                    self.set_banner(
+                        BannerKind::Success,
+                        format!(
+                            "Added {} revised candidate(s) (total: {}). Compare with ↑/↓.",
+                            result.candidates.len(),
+                            self.candidates.len()
+                        ),
+                    );
+                } else {
+                    self.candidates = result.candidates.clone();
+                    self.candidate_cursor = 0;
+                    self.candidate_scroll = 0;
+                    self.show_candidate_detail = true;
+                    self.current_phase = "Candidate review".to_string();
+                    self.screen = TuiScreen::Review;
+                    self.set_banner(
+                        BannerKind::Success,
+                        format!(
+                            "Generated {} candidate(s). Human review required.",
+                            self.candidates.len()
+                        ),
+                    );
+                }
+                self.pending_revision = false;
             }
             OperationState::Paused => {
+                self.pending_revision = false;
                 self.current_phase = "Paused".to_string();
                 self.screen = TuiScreen::Paused;
                 self.set_banner(
@@ -618,6 +688,7 @@ impl TuiState {
                 );
             }
             OperationState::Cancelled => {
+                self.pending_revision = false;
                 self.current_phase = "Cancelled".to_string();
                 self.error_title = Some("Generation Cancelled".to_string());
                 self.error_detail = Some(
@@ -631,6 +702,7 @@ impl TuiState {
                 self.screen = TuiScreen::Error;
             }
             OperationState::Invalidated => {
+                self.pending_revision = false;
                 self.current_phase = "Invalidated".to_string();
                 let first = result.failures.first();
                 self.error_title = Some("Snapshot Invalidated".to_string());
@@ -641,6 +713,7 @@ impl TuiState {
                 self.screen = TuiScreen::Error;
             }
             _ => {
+                self.pending_revision = false;
                 self.current_phase = "Failed".to_string();
                 let first = result.failures.first();
                 self.error_title = Some(match first.map(|f| f.kind) {
@@ -661,6 +734,155 @@ impl TuiState {
 
     pub fn format_selected_message(&self) -> Option<String> {
         self.selected_candidate().map(|c| c.message.format_plain())
+    }
+
+    /// Open the multiline feedback screen targeting the currently selected candidate.
+    pub fn open_feedback_input(&mut self) -> bool {
+        if self.active_generation {
+            self.set_banner(
+                BannerKind::Warning,
+                "Cannot start revision while generation is active.",
+            );
+            return false;
+        }
+        let Some(cand) = self.candidates.get(self.candidate_cursor) else {
+            return false;
+        };
+        self.feedback_target_candidate_id = Some(cand.candidate_id.clone());
+        self.feedback_target_index = Some(self.candidate_cursor);
+        self.feedback_target_subject = Some(cand.message.subject.clone());
+        self.feedback_input.clear();
+        self.feedback_cursor_char = 0;
+        self.screen = TuiScreen::RegenerateFeedback;
+        self.dirty = true;
+        true
+    }
+
+    /// Cancel feedback entry and return cleanly to candidate review without losing candidates.
+    pub fn cancel_feedback_input(&mut self) {
+        self.feedback_target_candidate_id = None;
+        self.feedback_target_index = None;
+        self.feedback_target_subject = None;
+        self.feedback_input.clear();
+        self.feedback_cursor_char = 0;
+        self.pending_revision = false;
+        self.screen = if self.candidates.is_empty() {
+            TuiScreen::Overview
+        } else {
+            TuiScreen::Review
+        };
+        self.dirty = true;
+    }
+
+    fn feedback_byte_index(&self, char_idx: usize) -> usize {
+        self.feedback_input
+            .char_indices()
+            .nth(char_idx)
+            .map(|(i, _)| i)
+            .unwrap_or(self.feedback_input.len())
+    }
+
+    pub fn feedback_insert_char(&mut self, ch: char) {
+        const MAX_FEEDBACK_CHARS: usize = 2_000;
+        if self.feedback_input.chars().count() >= MAX_FEEDBACK_CHARS {
+            return;
+        }
+        let idx = self.feedback_byte_index(self.feedback_cursor_char);
+        self.feedback_input.insert(idx, ch);
+        self.feedback_cursor_char += 1;
+        self.dirty = true;
+    }
+
+    pub fn feedback_insert_newline(&mut self) {
+        self.feedback_insert_char('\n');
+    }
+
+    pub fn feedback_backspace(&mut self) {
+        if self.feedback_cursor_char == 0 {
+            return;
+        }
+        let end = self.feedback_byte_index(self.feedback_cursor_char);
+        let start = self.feedback_byte_index(self.feedback_cursor_char - 1);
+        self.feedback_input.replace_range(start..end, "");
+        self.feedback_cursor_char -= 1;
+        self.dirty = true;
+    }
+
+    pub fn feedback_delete(&mut self) {
+        let len = self.feedback_input.chars().count();
+        if self.feedback_cursor_char >= len {
+            return;
+        }
+        let start = self.feedback_byte_index(self.feedback_cursor_char);
+        let end = self.feedback_byte_index(self.feedback_cursor_char + 1);
+        self.feedback_input.replace_range(start..end, "");
+        self.dirty = true;
+    }
+
+    pub fn feedback_move_left(&mut self) {
+        if self.feedback_cursor_char > 0 {
+            self.feedback_cursor_char -= 1;
+            self.dirty = true;
+        }
+    }
+
+    pub fn feedback_move_right(&mut self) {
+        if self.feedback_cursor_char < self.feedback_input.chars().count() {
+            self.feedback_cursor_char += 1;
+            self.dirty = true;
+        }
+    }
+
+    pub fn feedback_move_home(&mut self) {
+        let prefix: String = self
+            .feedback_input
+            .chars()
+            .take(self.feedback_cursor_char)
+            .collect();
+        if let Some(pos) = prefix.rfind('\n') {
+            self.feedback_cursor_char = prefix[..=pos].chars().count();
+        } else {
+            self.feedback_cursor_char = 0;
+        }
+        self.dirty = true;
+    }
+
+    pub fn feedback_move_end(&mut self) {
+        let chars: Vec<char> = self.feedback_input.chars().collect();
+        let mut i = self.feedback_cursor_char;
+        while i < chars.len() && chars[i] != '\n' {
+            i += 1;
+        }
+        self.feedback_cursor_char = i;
+        self.dirty = true;
+    }
+
+    /// Build a focused single-candidate [`RevisionContext`] and mark the next run as a revision.
+    pub fn take_revision_context(&mut self) -> Option<crate::generation::RevisionContext> {
+        let target_id = self
+            .feedback_target_candidate_id
+            .clone()
+            .or_else(|| self.selected_candidate().map(|c| c.candidate_id.clone()))?;
+        let target_msg = self
+            .candidates
+            .iter()
+            .find(|c| c.candidate_id == target_id)?
+            .message
+            .format_plain();
+        let fb = if self.feedback_input.trim().is_empty() {
+            None
+        } else {
+            Some(self.feedback_input.trim().to_string())
+        };
+        self.pending_revision = true;
+        self.feedback_target_candidate_id = None;
+        self.feedback_target_index = None;
+        self.feedback_target_subject = None;
+        self.feedback_input.clear();
+        self.feedback_cursor_char = 0;
+        Some(crate::generation::RevisionContext::new(
+            target_id, target_msg, fb,
+        ))
     }
 }
 

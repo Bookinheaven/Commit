@@ -6,6 +6,8 @@ pub mod diff;
 pub mod environment;
 pub mod generation;
 pub mod git;
+pub mod git_workflow;
+pub mod hierarchical;
 pub mod policy;
 pub mod provider;
 pub mod routing;

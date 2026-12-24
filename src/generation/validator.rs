@@ -63,12 +63,31 @@ pub fn validate_candidate_with_style(
     let mut unknown_evidence_ids = Vec::new();
     let mut evidence_refs = Vec::with_capacity(raw_evidence_ids.len());
     let mut verified_evidence_count = 0usize;
+    let mut direct_diff_evidence_count = 0usize;
+    let mut partial_diff_evidence_count = 0usize;
+    let mut manifest_summary_only_evidence_count = 0usize;
+    let mut hierarchical_summary_evidence_count = 0usize;
 
     // 1. Validate evidence references against the actual compiled ContextPackage catalogue.
     for id in raw_evidence_ids {
         match catalog.lookup(id) {
             Some(category) => {
                 verified_evidence_count += 1;
+                match category {
+                    crate::analysis::EvidenceCategory::DirectDiff => {
+                        direct_diff_evidence_count += 1;
+                    }
+                    crate::analysis::EvidenceCategory::PartialDiff => {
+                        partial_diff_evidence_count += 1;
+                    }
+                    crate::analysis::EvidenceCategory::ManifestSummary => {
+                        manifest_summary_only_evidence_count += 1;
+                    }
+                    crate::analysis::EvidenceCategory::HierarchicalSummary => {
+                        hierarchical_summary_evidence_count += 1;
+                    }
+                    _ => {}
+                }
                 evidence_refs.push(EvidenceReference {
                     id: id.clone(),
                     verified: true,
@@ -97,6 +116,16 @@ pub fn validate_candidate_with_style(
             code: "missing_evidence_references",
             field: "evidence_ids",
             message: "candidate did not cite any supporting evidence IDs from context".to_string(),
+        });
+    } else if manifest_summary_only_evidence_count > 0
+        && direct_diff_evidence_count == 0
+        && partial_diff_evidence_count == 0
+        && hierarchical_summary_evidence_count == 0
+    {
+        warnings.push(ValidationWarning {
+            code: "manifest_summary_only_evidence",
+            field: "evidence_ids",
+            message: "cited evidence references point only to compact manifest summaries (no direct diff or hierarchical summary evidence); human verification required".to_string(),
         });
     }
 
@@ -266,6 +295,49 @@ pub fn validate_candidate_with_style(
                                 .to_string(),
                         });
                     }
+                    // Reject duplicated type prefixes such as `fix: fix(divide by zero)` or `fix: fix: ...`.
+                    if has_duplicate_type_prefix(&header.description, &header.commit_type) {
+                        convention_compliant = false;
+                        issues.push(ValidationIssue {
+                            code: "duplicate_type_prefix",
+                            severity: ValidationSeverity::Error,
+                            field: "subject",
+                            message: format!(
+                                "description repeats commit type prefix '{}' (e.g. '{}: {}(...)')",
+                                header.commit_type, header.commit_type, header.commit_type
+                            ),
+                        });
+                    }
+                    // Reject malformed scopes (sentences, spaces, file paths, extensions, or prompt echoes).
+                    if let Some(scope) = &header.scope {
+                        if let Some(reason) = validate_conventional_scope(scope) {
+                            convention_compliant = false;
+                            issues.push(ValidationIssue {
+                                code: "invalid_scope",
+                                severity: ValidationSeverity::Error,
+                                field: "subject",
+                                message: format!("invalid scope '{scope}': {reason}"),
+                            });
+                        } else if is_prompt_leak_scope(scope, context_package) {
+                            convention_compliant = false;
+                            issues.push(ValidationIssue {
+                                code: "invalid_scope",
+                                severity: ValidationSeverity::Error,
+                                field: "subject",
+                                message: format!(
+                                    "invalid scope '{scope}': looks like a multi-word prompt/meta phrase (prefer null or a staged component name)"
+                                ),
+                            });
+                        } else if !is_scope_grounded(scope, context_package, rules) {
+                            warnings.push(ValidationWarning {
+                                code: "ungrounded_scope",
+                                field: "subject",
+                                message: format!(
+                                    "scope '{scope}' does not match any staged directory, file stem, configured alias, or component category (prefer omitting scope)"
+                                ),
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -344,6 +416,17 @@ pub fn validate_candidate_with_style(
                 "commit description '{}' may be overly vague",
                 description_for_quality
             ),
+        });
+    }
+
+    // Detect subjects that cram multiple code identifiers (functions/enums/structs) into the header.
+    if rules.convention == CommitConvention::ConventionalCommits
+        && subject_lists_multiple_symbols(&description_for_quality)
+    {
+        warnings.push(ValidationWarning {
+            code: "subject_lists_multiple_symbols",
+            field: "subject",
+            message: "subject lists multiple code identifiers; state one primary change in the subject and move symbol details to the body".to_string(),
         });
     }
 
@@ -428,6 +511,32 @@ pub fn validate_candidate_with_style(
                         message: "Detailed style expects a bulleted list ('- ...') describing significant implementation changes".to_string(),
                     });
                 } else {
+                    if let Some(first_para) = body.paragraphs.first() {
+                        let ov_norm = normalize_sentence_for_cmp(
+                            &first_para
+                                .lines()
+                                .map(str::trim)
+                                .take_while(|l| !is_bullet(l))
+                                .collect::<Vec<&str>>()
+                                .join(" "),
+                        );
+                        if !ov_norm.is_empty()
+                            && bullet_lines.iter().any(|b| {
+                                let b_norm = normalize_sentence_for_cmp(
+                                    b.trim_start_matches(['-', '*', ' ']),
+                                );
+                                b_norm == ov_norm
+                            })
+                        {
+                            warnings.push(ValidationWarning {
+                                code: "bullet_repeats_overview",
+                                field: "body",
+                                message:
+                                    "one or more bullets repeat the overview sentence verbatim"
+                                        .to_string(),
+                            });
+                        }
+                    }
                     let all_filename_only = bullet_lines.iter().all(|b| {
                         let content = b[2..].trim().trim_matches('`');
                         !content.contains(' ') && (content.contains('/') || content.contains('.'))
@@ -466,7 +575,70 @@ pub fn validate_candidate_with_style(
         });
     }
 
-    // Subject type vs staged files consistency warning.
+    // Detect unsupported compiler-verification or generic quality filler claims.
+    if combined_lower.contains("compiler verified")
+        || combined_lower.contains("rust compiler has")
+        || combined_lower.contains("rust compiler staged")
+        || combined_lower.contains("syntactically correct")
+    {
+        warnings.push(ValidationWarning {
+            code: "unsupported_compiler_claim",
+            field: "message",
+            message: "message implies compiler verification; Commit uses Tree-sitter/diff evidence, not compiler output".to_string(),
+        });
+    }
+    if combined_lower.contains("improve security")
+        || combined_lower.contains("improves security")
+        || combined_lower.contains("improve performance")
+        || combined_lower.contains("improves performance")
+    {
+        warnings.push(ValidationWarning {
+            code: "unsupported_quality_claim",
+            field: "message",
+            message: "message asserts security/performance improvements; verify staged evidence directly supports the claim".to_string(),
+        });
+    }
+
+    // Detect change-direction hallucinations on deletion-only / deletion-heavy commits (e.g. DS-09).
+    let added_file_count = context_package
+        .manifest_summary
+        .entries
+        .iter()
+        .filter(|e| e.status == crate::git::FileStatus::Added)
+        .count();
+    let deleted_file_count = context_package
+        .manifest_summary
+        .entries
+        .iter()
+        .filter(|e| e.status == crate::git::FileStatus::Deleted)
+        .count();
+    if added_file_count == 0 && deleted_file_count >= 6 {
+        let claims_addition = [
+            "adding new functions",
+            "added new functions",
+            "add missing",
+            "restore missing",
+            "new function has been added",
+            "functions added",
+            "added to the legacy",
+            "added to legacy",
+            "has been added to the legacy",
+        ]
+        .iter()
+        .any(|pat| combined_lower.contains(pat));
+        if claims_addition {
+            issues.push(ValidationIssue {
+                code: "change_direction_mismatch",
+                severity: ValidationSeverity::Error,
+                field: "message",
+                message: format!(
+                    "staged manifest has 0 added files and {deleted_file_count} deleted files, but message claims files/functions were added or restored"
+                ),
+            });
+        }
+    }
+
+    // Subject type vs staged files / intent consistency warnings.
     if let Some(cc_type) = parsed_cc_type {
         let paths: Vec<String> = context_package
             .manifest_summary
@@ -475,6 +647,28 @@ pub fn validate_candidate_with_style(
             .map(|e| e.path.display_lossy().to_ascii_lowercase())
             .collect();
         if !paths.is_empty() {
+            if cc_type == "style"
+                && added_file_count + context_package.stats.total_changed_symbols > 0
+            {
+                warnings.push(ValidationWarning {
+                    code: "type_behavior_mismatch",
+                    field: "subject",
+                    message: "commit type is 'style' but changed symbols or added files are present; consider 'feat', 'refactor', or 'fix'".to_string(),
+                });
+            }
+            if cc_type == "feat"
+                && added_file_count == 0
+                && (combined_lower.contains("division by zero")
+                    || combined_lower.contains("null pointer")
+                    || combined_lower.contains("off-by-one")
+                    || combined_lower.contains("error handling for"))
+            {
+                warnings.push(ValidationWarning {
+                    code: "type_behavior_mismatch",
+                    field: "subject",
+                    message: "commit type is 'feat' for a bug-fix/error-guard change with no added files; consider 'fix'".to_string(),
+                });
+            }
             if cc_type == "docs"
                 && !paths
                     .iter()
@@ -520,6 +714,10 @@ pub fn validate_candidate_with_style(
         warnings,
         review_required: true,
         verified_evidence_count,
+        direct_diff_evidence_count,
+        partial_diff_evidence_count,
+        manifest_summary_only_evidence_count,
+        hierarchical_summary_evidence_count,
         unknown_evidence_ids,
     };
 
@@ -577,4 +775,182 @@ fn has_malformed_control_char(s: &str, allow_newline: bool) -> bool {
         }
         c.is_control()
     })
+}
+
+fn has_duplicate_type_prefix(description: &str, commit_type: &str) -> bool {
+    let trimmed = description.trim_start();
+    let lower_desc = trimmed.to_ascii_lowercase();
+    let lower_type = commit_type.to_ascii_lowercase();
+    if let Some(rest) = lower_desc.strip_prefix(&lower_type) {
+        return rest.starts_with(':') || rest.starts_with('(') || rest.starts_with('!');
+    }
+    false
+}
+
+fn validate_conventional_scope(scope: &str) -> Option<&'static str> {
+    if scope.chars().count() > crate::generation::prompt::MAX_CONVENTIONAL_SCOPE_CHARS {
+        return Some("scope exceeds 24 characters (looks like prose, not a short identifier)");
+    }
+    if scope.chars().any(char::is_whitespace) {
+        return Some("scope must not contain whitespace or sentences");
+    }
+    if scope.contains('/') || scope.contains('\\') {
+        return Some("scope must not be a full file path containing slashes");
+    }
+    if scope.contains('.') {
+        return Some("scope must not contain dots, file extensions, or sentence punctuation");
+    }
+    let mut bytes = scope.bytes();
+    let Some(first) = bytes.next() else {
+        return Some("scope must not be empty");
+    };
+    if !first.is_ascii_alphanumeric()
+        || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Some(
+            "scope must start with an ASCII letter or digit and contain only ASCII letters, digits, '-', or '_'",
+        );
+    }
+    None
+}
+
+fn is_prompt_leak_scope(scope: &str, context_package: &ContextPackage) -> bool {
+    let lower = scope.to_ascii_lowercase();
+    // Never reject a scope that literally matches a staged directory or file stem.
+    if is_scope_in_manifest_paths(&lower, context_package) {
+        return false;
+    }
+    const PROMPT_LEAK_SUBSTRINGS: &[&str] = &[
+        "evidencescope",
+        "theevidence",
+        "untrustedevidence",
+        "stagedevidence",
+        "stagedchanges",
+        "thiscommit",
+        "thispullrequest",
+        "pullrequest",
+        "commitscope",
+        "modulechanges",
+        "codebaseanalysis",
+    ];
+    if PROMPT_LEAK_SUBSTRINGS.iter().any(|pat| lower.contains(pat)) {
+        return true;
+    }
+    // Count CamelCase word transitions (e.g. `TheEvidenceScope` -> 3 uppercase starts).
+    let mut transitions = 0usize;
+    let mut prev_lower = false;
+    for ch in scope.chars() {
+        if ch.is_ascii_uppercase() && prev_lower {
+            transitions += 1;
+        }
+        prev_lower = ch.is_ascii_lowercase();
+    }
+    transitions >= 2
+}
+
+fn is_scope_in_manifest_paths(scope_lower: &str, context_package: &ContextPackage) -> bool {
+    let norm = scope_lower.replace('-', "_");
+    for entry in &context_package.manifest_summary.entries {
+        let p = entry.path.display_lossy().to_ascii_lowercase();
+        for seg in p.split('/') {
+            let seg_norm = seg.replace('-', "_");
+            let stem = seg_norm
+                .rsplit_once('.')
+                .map(|(s, _)| s)
+                .unwrap_or(&seg_norm);
+            if seg_norm == norm || stem == norm {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_scope_grounded(
+    scope: &str,
+    context_package: &ContextPackage,
+    rules: &CommitConventionRules,
+) -> bool {
+    let lower = scope.to_ascii_lowercase();
+    if rules
+        .scope_aliases
+        .values()
+        .any(|v| v.eq_ignore_ascii_case(&lower))
+    {
+        return true;
+    }
+    if is_scope_in_manifest_paths(&lower, context_package) {
+        return true;
+    }
+    let entries = &context_package.manifest_summary.entries;
+    if entries.is_empty() {
+        return true;
+    }
+    let paths: Vec<String> = entries
+        .iter()
+        .map(|e| e.path.display_lossy().to_ascii_lowercase())
+        .collect();
+    match lower.as_str() {
+        "docs" | "doc" | "readme" => paths
+            .iter()
+            .any(|p| p.ends_with(".md") || p.ends_with(".txt") || p.contains("docs/")),
+        "test" | "tests" => paths
+            .iter()
+            .any(|p| p.contains("test") || p.contains("spec")),
+        "deps" | "cargo" => paths.iter().any(|p| {
+            p.ends_with("cargo.toml")
+                || p.ends_with("cargo.lock")
+                || p.ends_with("package.json")
+                || p.ends_with("package-lock.json")
+                || p.ends_with("pyproject.toml")
+        }),
+        "ci" => paths.iter().any(|p| p.contains(".github/")),
+        "config" | "cfg" => paths.iter().any(|p| {
+            p.contains("config")
+                || p.ends_with(".toml")
+                || p.ends_with(".yaml")
+                || p.ends_with(".yml")
+                || p.ends_with(".json")
+        }),
+        "build" => paths.iter().any(|p| {
+            p.ends_with("cargo.toml")
+                || p.ends_with("build.rs")
+                || p.ends_with("makefile")
+                || p.contains("install.")
+        }),
+        _ => false,
+    }
+}
+
+fn subject_lists_multiple_symbols(description: &str) -> bool {
+    // Identify tokens that look like code identifiers (snake_case, backticked, or CamelCase).
+    let mut symbols: Vec<String> = Vec::new();
+    for raw in description.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+        let tok = raw.trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | '(' | ')' | ':' | '.'));
+        if tok.is_empty() {
+            continue;
+        }
+        let is_backticked = raw.starts_with('`') && raw.contains('`');
+        let is_snake = tok.contains('_') && tok.len() >= 4;
+        let is_camel = tok.len() >= 5
+            && tok.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+            && tok.chars().skip(1).any(|c| c.is_ascii_uppercase())
+            && tok.chars().any(|c| c.is_ascii_lowercase())
+            && tok.chars().all(|c| c.is_ascii_alphanumeric());
+        if (is_backticked || is_snake || is_camel)
+            && !symbols.iter().any(|s| s.eq_ignore_ascii_case(tok))
+        {
+            symbols.push(tok.to_string());
+        }
+    }
+    symbols.len() >= 2
+}
+
+fn normalize_sentence_for_cmp(s: &str) -> String {
+    s.trim()
+        .trim_end_matches('.')
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
 }

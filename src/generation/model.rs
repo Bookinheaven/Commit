@@ -32,6 +32,8 @@ pub enum MessageStyle {
     Concise,
 }
 
+use std::collections::BTreeMap;
+
 /// Configurable project commit convention rules (distinguishes hard errors from warnings).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitConventionRules {
@@ -39,6 +41,10 @@ pub struct CommitConventionRules {
     pub allowed_types: Vec<String>,
     pub allow_scope: bool,
     pub require_scope: bool,
+    /// Optional deterministic path-prefix/segment → scope alias mappings
+    /// (e.g. `{"src/git_workflow": "workflow", "src/context": "pipeline"}`).
+    #[serde(default)]
+    pub scope_aliases: BTreeMap<String, String>,
     pub allow_breaking_change_marker: bool,
     pub require_breaking_footer_for_bang: bool,
     pub required_footer_tokens: Vec<String>,
@@ -63,6 +69,7 @@ impl Default for CommitConventionRules {
             .collect(),
             allow_scope: true,
             require_scope: false,
+            scope_aliases: BTreeMap::new(),
             allow_breaking_change_marker: true,
             require_breaking_footer_for_bang: false,
             required_footer_tokens: Vec::new(),
@@ -241,6 +248,9 @@ pub enum ValidationStatus {
 }
 
 /// Result of deterministic structural, convention, and evidence validation.
+///
+/// NOTE: `verified_evidence_count` reports how many cited IDs resolved in the
+/// compiled catalogue. It does NOT prove the model's prose is factually correct.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CandidateValidation {
     pub status: ValidationStatus,
@@ -249,7 +259,59 @@ pub struct CandidateValidation {
     pub warnings: Vec<ValidationWarning>,
     pub review_required: bool,
     pub verified_evidence_count: usize,
+    pub direct_diff_evidence_count: usize,
+    pub partial_diff_evidence_count: usize,
+    pub manifest_summary_only_evidence_count: usize,
+    pub hierarchical_summary_evidence_count: usize,
     pub unknown_evidence_ids: Vec<String>,
+}
+
+/// Warning codes that block a candidate from passing the clean quality gate
+/// (distinct from advisory formatting preferences like line wrap or subject length).
+pub const QUALITY_GATE_BLOCKING_WARNING_CODES: &[&str] = &[
+    "filename_only_body",
+    "type_behavior_mismatch",
+    "type_file_mismatch",
+    "ungrounded_scope",
+    "bullet_repeats_overview",
+    "overview_repeats_subject",
+    "duplicate_subject_in_body",
+    "unsupported_test_claim",
+    "unsupported_compiler_claim",
+    "unsupported_quality_claim",
+    "missing_overview_paragraph",
+    "missing_bullet_list",
+    "vague_subject",
+    "subject_lists_multiple_symbols",
+];
+
+impl CandidateValidation {
+    /// Warnings that indicate a substantive quality/grounding problem requiring revision.
+    pub fn quality_gate_blocking_warnings(&self) -> Vec<&ValidationWarning> {
+        self.warnings
+            .iter()
+            .filter(|w| QUALITY_GATE_BLOCKING_WARNING_CODES.contains(&w.code))
+            .collect()
+    }
+
+    /// True when the candidate has hard errors or quality-gate-blocking warnings.
+    pub fn needs_revision(&self) -> bool {
+        self.status == ValidationStatus::Invalid
+            || !self.quality_gate_blocking_warnings().is_empty()
+    }
+
+    /// Concise quality-gate classification separated from pure formatting advisories.
+    pub fn quality_gate_status(&self) -> &'static str {
+        if self.status == ValidationStatus::Invalid {
+            "Rejected"
+        } else if !self.quality_gate_blocking_warnings().is_empty() {
+            "NeedsRevision"
+        } else if !self.warnings.is_empty() {
+            "CleanWithAdvisories"
+        } else {
+            "Clean"
+        }
+    }
 }
 
 /// One generated commit-message candidate with full validation and execution provenance.
@@ -267,7 +329,41 @@ pub struct CommitMessageCandidate {
     pub metrics: Option<ProviderMetrics>,
     /// Set when identical message text appeared in an earlier candidate (never hidden or ranked).
     pub is_duplicate_of: Option<String>,
+    /// Candidate ID that this candidate was revised from during feedback-guided regeneration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_candidate_id: Option<String>,
+    /// Optional user feedback that guided this revision (None for initial candidates or blank feedback).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_feedback: Option<String>,
     pub review_required: bool,
+}
+
+/// Focused revision context referencing a single previous candidate and optional user feedback.
+///
+/// The previous candidate is a revision target only — never a substitute for staged Git evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevisionContext {
+    pub previous_candidate_id: String,
+    pub previous_message: String,
+    pub user_feedback: Option<String>,
+}
+
+impl RevisionContext {
+    /// Construct a revision context trimming blank feedback to `None`.
+    pub fn new(
+        previous_candidate_id: impl Into<String>,
+        previous_message: impl Into<String>,
+        user_feedback: Option<String>,
+    ) -> Self {
+        let normalized_feedback = user_feedback
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self {
+            previous_candidate_id: previous_candidate_id.into(),
+            previous_message: previous_message.into(),
+            user_feedback: normalized_feedback,
+        }
+    }
 }
 
 /// Bounded options controlling generation behavior.
@@ -283,6 +379,8 @@ pub struct GenerationOptions {
     pub temperature: Option<f32>,
     /// Optional developer-supplied context (explicitly isolated from untrusted repo content).
     pub developer_context: Option<String>,
+    /// Optional single-candidate revision target and feedback for feedback-guided regeneration.
+    pub revision: Option<RevisionContext>,
 }
 
 impl Default for GenerationOptions {
@@ -293,6 +391,7 @@ impl Default for GenerationOptions {
             include_body: true,
             temperature: Some(0.2),
             developer_context: None,
+            revision: None,
         }
     }
 }

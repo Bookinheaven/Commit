@@ -78,6 +78,9 @@ pub struct ProviderRequest {
     /// Optional provider-neutral requested context-window size (input + output tokens).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_window_tokens: Option<u64>,
+    /// Optional provider-neutral thinking-mode control (`Some(false)` disables thinking when supported).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_mode: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_options: Option<ProviderSpecificOptions>,
 }
@@ -94,6 +97,7 @@ impl ProviderRequest {
             stop: Vec::new(),
             response_schema: None,
             context_window_tokens: None,
+            thinking_mode: None,
             provider_options: None,
         }
     }
@@ -125,6 +129,11 @@ impl ProviderRequest {
 
     pub fn with_context_window_tokens(mut self, tokens: u64) -> Self {
         self.context_window_tokens = Some(tokens);
+        self
+    }
+
+    pub fn with_thinking_mode(mut self, mode: Option<bool>) -> Self {
+        self.thinking_mode = mode;
         self
     }
 

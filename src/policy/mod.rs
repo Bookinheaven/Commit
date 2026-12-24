@@ -3,7 +3,10 @@
 pub mod evaluator;
 pub mod model;
 
-pub use evaluator::{assess_resource_pressure, evaluate_final_policy, evaluate_preliminary_policy};
+pub use evaluator::{
+    assess_resource_pressure, assess_resource_pressure_for_model, evaluate_final_policy,
+    evaluate_preliminary_policy, evaluate_preliminary_policy_for_model,
+};
 pub use model::{
     AnalysisEffort, EffectivePolicyInputs, ExecutionDisposition, FinalExecutionPolicy,
     FinalPolicyInput, HardSafetyLimits, ModelExecutionRequirements, PolicyPreferences,

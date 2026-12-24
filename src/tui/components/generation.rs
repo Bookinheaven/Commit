@@ -5,17 +5,31 @@ use crate::tui::theme::TuiTheme;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph, Wrap};
+
+const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTheme) {
-    let chunks = Layout::vertical([Constraint::Length(5), Constraint::Min(3)]).split(area);
+    let chunks = Layout::vertical([Constraint::Length(6), Constraint::Min(3)]).split(area);
 
     let elapsed_secs = state.elapsed.as_secs_f32();
+    let is_thermal_pause = state.current_phase.to_ascii_lowercase().contains("thermal");
+    let spinner = if is_thermal_pause {
+        "⏸"
+    } else {
+        let idx = ((state.elapsed.as_millis() / 100) as usize) % SPINNER.len();
+        SPINNER[idx]
+    };
+    let phase_style = if is_thermal_pause {
+        theme.warning
+    } else {
+        theme.accent
+    };
     let tok_info = match (state.live_input_tokens, state.live_output_tokens) {
-        (Some(i), Some(o)) => format!("tokens: in={i} out={o} (provider-reported)"),
-        (Some(i), None) => format!("tokens: in={i} (provider-reported)"),
-        (None, Some(o)) => format!("tokens: out={o} (provider-reported)"),
-        (None, None) => "tokens: awaiting provider metrics".to_string(),
+        (Some(i), Some(o)) => format!("in={i}  out={o} (provider-reported)"),
+        (Some(i), None) => format!("in={i} (provider-reported)"),
+        (None, Some(o)) => format!("out={o} (provider-reported)"),
+        (None, None) => "awaiting provider metrics".to_string(),
     };
     let cancel_note = if state.cancel_requested {
         "  [cancelling; server-side abort is best-effort]"
@@ -28,31 +42,64 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTh
         String::new()
     };
 
-    let info_lines = vec![
+    let mut info_lines = vec![
         Line::from(vec![
-            Span::styled("Phase: ", theme.muted),
-            Span::styled(&state.current_phase, theme.accent),
+            Span::styled(format!("{spinner} "), phase_style),
+            Span::styled(&state.current_phase, phase_style),
             Span::styled(cancel_note, theme.warning),
         ]),
         Line::from(vec![
-            Span::styled("Model: ", theme.muted),
+            Span::styled("Model   ", theme.muted),
             Span::raw(state.selected_model.as_deref().unwrap_or("auto/evaluating")),
-            Span::styled("   Elapsed: ", theme.muted),
-            Span::raw(format!("{elapsed_secs:.1}s")),
+            Span::styled("   Elapsed   ", theme.muted),
+            Span::styled(format!("{elapsed_secs:.1}s"), theme.title),
             Span::styled(dropped_note, theme.warning),
         ]),
-        Line::from(vec![Span::styled(tok_info, theme.muted)]),
+        Line::from(vec![
+            Span::styled("Tokens  ", theme.muted),
+            Span::styled(tok_info, theme.muted),
+        ]),
     ];
+    if is_thermal_pause {
+        info_lines.push(Line::from(Span::styled(
+            "Cooling down safely — generation restarts automatically once CPU temperature drops.",
+            theme.muted,
+        )));
+    }
 
     let info_block = Block::default()
-        .title(" Generation ")
-        .borders(Borders::TOP)
-        .border_style(theme.border);
-    frame.render_widget(Paragraph::new(info_lines).block(info_block), chunks[0]);
+        .title(if is_thermal_pause {
+            " Thermal Cooldown "
+        } else {
+            " Generation "
+        })
+        .title_style(if is_thermal_pause {
+            theme.warning
+        } else {
+            theme.section_heading
+        })
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(if is_thermal_pause {
+            theme.warning
+        } else {
+            theme.border_focus
+        })
+        .padding(Padding::horizontal(1));
+    frame.render_widget(
+        Paragraph::new(info_lines)
+            .wrap(Wrap { trim: false })
+            .block(info_block),
+        chunks[0],
+    );
 
     let preview_lines = if state.streaming_preview.is_empty() {
         vec![Line::from(Span::styled(
-            "Waiting for model stream output...",
+            if is_thermal_pause {
+                "Waiting for CPU cooldown before restarting stage…"
+            } else {
+                "Waiting for model stream output…"
+            },
             theme.muted,
         ))]
     } else {
@@ -60,8 +107,11 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTh
     };
     let preview_block = Block::default()
         .title(" Live Stream Preview (unvalidated) ")
-        .borders(Borders::TOP)
-        .border_style(theme.border);
+        .title_style(theme.section_heading)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme.border)
+        .padding(Padding::horizontal(1));
     frame.render_widget(
         Paragraph::new(preview_lines)
             .wrap(Wrap { trim: false })
@@ -79,7 +129,21 @@ fn format_stream_preview(raw: &str, theme: &TuiTheme) -> Vec<Line<'static>> {
         return raw.lines().map(|l| Line::from(l.to_string())).collect();
     }
 
-    let subject = extract_partial_json_string(trimmed, "subject");
+    let subject = extract_partial_json_string(trimmed, "subject").or_else(|| {
+        let t = extract_partial_json_string(trimmed, "type")?;
+        let d = extract_partial_json_string(trimmed, "title")
+            .or_else(|| extract_partial_json_string(trimmed, "description"))
+            .unwrap_or_default();
+        let sc = extract_partial_json_string(trimmed, "scope")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let scope_part = sc.map(|s| format!("({s})")).unwrap_or_default();
+        if t.is_empty() && d.is_empty() {
+            None
+        } else {
+            Some(format!("{t}{scope_part}: {d}"))
+        }
+    });
     let overview = extract_partial_json_string(trimmed, "overview");
     let bullets = extract_partial_json_string_array(trimmed, "bullets");
     let body = extract_partial_json_string(trimmed, "body");

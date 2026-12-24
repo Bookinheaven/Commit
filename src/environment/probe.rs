@@ -339,11 +339,7 @@ pub async fn sample_runtime_resources<P: SystemProbe>(
     let cpu_utilization_pct =
         Observed::unavailable(ObservationStatus::Unavailable, None, Some(now));
 
-    let cpu_temperature_c = if os_name == "linux" {
-        read_linux_cpu_temperature(probe, now)
-    } else {
-        Observed::unavailable(ObservationStatus::Unsupported, None, Some(now))
-    };
+    let cpu_temperature_c = sample_cpu_temperature(probe);
 
     let gpus = if os_name == "linux" {
         match probe
@@ -641,14 +637,64 @@ fn parse_optional_f64(raw: &str) -> Option<f64> {
     t.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
+/// Sample only the host CPU temperature sensor (fast, non-invasive sysfs read).
+///
+/// Used both during full runtime assessment and for bounded periodic thermal checks
+/// during active generation without invoking external commands (`nvidia-smi`, Ollama).
+pub fn sample_cpu_temperature<P: SystemProbe>(probe: &P) -> Observed<f64> {
+    let now = probe.now();
+    if probe.os_name() == "linux" {
+        read_linux_cpu_temperature(probe, now)
+    } else {
+        Observed::unavailable(ObservationStatus::Unsupported, None, Some(now))
+    }
+}
+
 fn read_linux_cpu_temperature<P: SystemProbe>(probe: &P, now: SystemTime) -> Observed<f64> {
-    for zone in 0..8 {
-        let path = format!("/sys/class/thermal/thermal_zone{zone}/temp");
-        if let Ok(raw) = probe.read_text(&path)
-            && let Some(temp_c) = parse_cpu_temp_millicelsius(&raw)
-        {
-            return Observed::available(temp_c, path, now);
+    // Select the highest-priority identified CPU package sensor across thermal_zone0..15:
+    //   0: `x86_pkg_temp` (Intel package die temp matching hwmon/coretemp Package id 0)
+    //   1: `coretemp`, `k10temp`, `cpu-thermal`
+    //   2: `TCPU` (platform-reported CPU zone; can lag or differ from package die temp)
+    //   3: unidentified/generic ACPI fallback (e.g. `acpitz`), explicitly labeled.
+    // Never assume `acpitz` is the CPU package sensor or let `TCPU` shadow `x86_pkg_temp`.
+    let mut best: Option<(u8, String, String, f64)> = None;
+    for zone in 0..16 {
+        let temp_path = format!("/sys/class/thermal/thermal_zone{zone}/temp");
+        let Ok(raw_temp) = probe.read_text(&temp_path) else {
+            continue;
+        };
+        let Some(temp_c) = parse_cpu_temp_millicelsius(&raw_temp) else {
+            continue;
+        };
+        let type_path = format!("/sys/class/thermal/thermal_zone{zone}/type");
+        let zone_type = probe
+            .read_text(&type_path)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|_| "unknown".to_string());
+        let priority = match zone_type.as_str() {
+            "x86_pkg_temp" => 0,
+            "coretemp" | "k10temp" | "cpu-thermal" => 1,
+            "TCPU" => 2,
+            _ => 3,
+        };
+        let is_better = match &best {
+            None => true,
+            Some((best_prio, _, _, _)) => priority < *best_prio,
+        };
+        if is_better {
+            best = Some((priority, temp_path, zone_type, temp_c));
+            if priority == 0 {
+                break;
+            }
         }
+    }
+    if let Some((priority, path, zone_type, temp_c)) = best {
+        let source = if priority <= 2 {
+            format!("{path} ({zone_type})")
+        } else {
+            format!("{path} (unidentified thermal zone: {zone_type})")
+        };
+        return Observed::available(temp_c, source, now);
     }
     Observed::unavailable(ObservationStatus::Unavailable, None, Some(now))
 }

@@ -11,14 +11,17 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTh
     let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(area);
 
     if let Some(banner) = &state.banner {
-        let style = match banner.kind {
-            BannerKind::Info => theme.accent,
-            BannerKind::Success => theme.success,
-            BannerKind::Warning => theme.warning,
-            BannerKind::Error => theme.error,
+        let (icon, style) = match banner.kind {
+            BannerKind::Info => ("ℹ ", theme.accent),
+            BannerKind::Success => ("✔ ", theme.success),
+            BannerKind::Warning => ("⚠ ", theme.warning),
+            BannerKind::Error => ("✖ ", theme.error),
         };
         frame.render_widget(
-            Paragraph::new(Span::styled(&banner.message, style)),
+            Paragraph::new(Line::from(vec![
+                Span::styled(icon, style),
+                Span::styled(&banner.message, style),
+            ])),
             rows[0],
         );
     }
@@ -56,11 +59,22 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTh
             ("↑/↓/j/k", "Navigate"),
             ("PgUp/PgDn", "Scroll"),
             ("c", "Copy"),
-            ("r", "Regenerate"),
-            ("m", "Models"),
+            ("C", "Commit"),
+            ("U", "Commit+Push"),
+            ("r", "Regen"),
             ("?", "Help"),
             ("q", "Quit"),
         ],
+        TuiScreen::RegenerateFeedback => &[
+            ("Ctrl+S / Alt+Enter", "Submit"),
+            ("Enter", "Newline"),
+            ("←/→/Home/End", "Cursor"),
+            ("Esc", "Cancel"),
+        ],
+        TuiScreen::GitPreview | TuiScreen::GitPushConfirm => {
+            &[("y/Enter", "Confirm"), ("n/Esc", "Cancel")]
+        }
+        TuiScreen::GitResult => &[("Enter/Esc", "Return"), ("q", "Quit")],
         TuiScreen::Paused => &[
             ("r/Enter", "Resume"),
             ("R", "Recovery"),
@@ -81,10 +95,10 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTh
     let mut spans = Vec::new();
     for (idx, (key, label)) in shortcuts.iter().enumerate() {
         if idx > 0 {
-            spans.push(Span::styled("   ", theme.muted));
+            spans.push(Span::styled("  ", theme.muted));
         }
-        spans.push(Span::styled(*key, theme.footer_key));
-        spans.push(Span::raw(format!(" {label}")));
+        spans.push(Span::styled(format!(" {key} "), theme.keycap));
+        spans.push(Span::styled(format!(" {label}"), theme.muted));
     }
 
     frame.render_widget(Paragraph::new(Line::from(spans)), rows[1]);

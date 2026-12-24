@@ -20,6 +20,10 @@ pub enum ResponseParseError {
     #[error("model returned an empty response")]
     EmptyResponse,
 
+    /// Model response was truncated before JSON completed (never accepted as valid).
+    #[error("truncated structured JSON response ({kind}): {detail}")]
+    TruncatedJson { kind: &'static str, detail: String },
+
     #[error("malformed structured JSON response: {0}")]
     MalformedJson(String),
 
@@ -41,24 +45,37 @@ pub fn parse_candidate_response(raw: &str) -> Result<ParsedCandidatePayload, Res
     }
 
     let json_slice = strip_markdown_code_fence(trimmed);
-    let value: Value = serde_json::from_str(json_slice)
-        .map_err(|err| ResponseParseError::MalformedJson(err.to_string()))?;
+    let value: Value = serde_json::from_str(json_slice).map_err(|err| {
+        let msg = err.to_string();
+        if let Some(kind) = classify_json_truncation(&msg) {
+            ResponseParseError::TruncatedJson { kind, detail: msg }
+        } else {
+            ResponseParseError::MalformedJson(msg)
+        }
+    })?;
 
     let obj = value
         .as_object()
         .ok_or(ResponseParseError::InvalidFieldType("root object"))?;
 
-    let subject_val = obj
-        .get("subject")
-        .ok_or(ResponseParseError::MissingField("subject"))?;
-    let subject = subject_val
-        .as_str()
-        .ok_or(ResponseParseError::InvalidFieldType("subject"))?
-        .trim_matches(|c| c == ' ' || c == '\t')
-        .to_string();
-    if subject.trim().is_empty() {
-        return Err(ResponseParseError::EmptySubject);
-    }
+    let subject = if let Some(subject_val) = obj.get("subject") {
+        let raw_subject = subject_val
+            .as_str()
+            .ok_or(ResponseParseError::InvalidFieldType("subject"))?
+            .trim_matches(|c| c == ' ' || c == '\t')
+            .to_string();
+        if raw_subject.trim().is_empty() {
+            return Err(ResponseParseError::EmptySubject);
+        }
+        dedupe_repeated_conventional_prefix(&raw_subject)
+    } else if obj.contains_key("type")
+        || obj.contains_key("title")
+        || obj.contains_key("description")
+    {
+        parse_structured_conventional_subject(obj)?
+    } else {
+        return Err(ResponseParseError::MissingField("subject"));
+    };
 
     let body = if let Some(body_val) = obj.get("body") {
         match body_val {
@@ -210,6 +227,124 @@ pub fn parse_candidate_response(raw: &str) -> Result<ParsedCandidatePayload, Res
         },
         evidence_ids,
     })
+}
+
+fn parse_structured_conventional_subject(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<String, ResponseParseError> {
+    let commit_type = obj
+        .get("type")
+        .ok_or(ResponseParseError::MissingField("type"))?
+        .as_str()
+        .ok_or(ResponseParseError::InvalidFieldType("type"))?
+        .trim()
+        .trim_end_matches(':')
+        .trim();
+    if commit_type.is_empty() {
+        return Err(ResponseParseError::EmptySubject);
+    }
+
+    let scope = match obj.get("scope") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s
+                .trim()
+                .strip_prefix('(')
+                .and_then(|v| v.strip_suffix(')'))
+                .unwrap_or_else(|| s.trim())
+                .trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Some(_) => return Err(ResponseParseError::InvalidFieldType("scope")),
+    };
+
+    let breaking = match obj.get("breaking") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(ResponseParseError::InvalidFieldType("breaking")),
+    };
+
+    let (field_name, raw_val) = if let Some(v) = obj.get("title") {
+        ("title", v)
+    } else if let Some(v) = obj.get("description") {
+        ("description", v)
+    } else {
+        return Err(ResponseParseError::MissingField("title"));
+    };
+    let raw_desc = raw_val
+        .as_str()
+        .ok_or(ResponseParseError::InvalidFieldType(field_name))?
+        .trim_matches(|c| c == ' ' || c == '\t');
+    let description = strip_duplicate_type_prefix(raw_desc, commit_type).trim();
+    if description.is_empty() {
+        return Err(ResponseParseError::EmptySubject);
+    }
+
+    let scope_part = scope.map(|s| format!("({s})")).unwrap_or_default();
+    let bang_part = if breaking { "!" } else { "" };
+    Ok(format!(
+        "{commit_type}{scope_part}{bang_part}: {description}"
+    ))
+}
+
+/// Strip a leading `<commit_type>[(scope)][!]:` prefix from `desc` when it duplicates `commit_type`.
+fn strip_duplicate_type_prefix<'a>(desc: &'a str, commit_type: &str) -> &'a str {
+    let mut cur = desc.trim_start();
+    while let Some((prefix, rest)) = cur.split_once(':') {
+        let prefix_no_bang = prefix.strip_suffix('!').unwrap_or(prefix).trim();
+        let prefix_type = prefix_no_bang
+            .split_once('(')
+            .map(|(t, _)| t)
+            .unwrap_or(prefix_no_bang);
+        if prefix_type.eq_ignore_ascii_case(commit_type)
+            && (!prefix_no_bang.contains('(') || prefix_no_bang.ends_with(')'))
+        {
+            cur = rest.trim_start();
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+/// Collapse duplicated leading `<type>[(scope)][!]: <type>[(scope)][!]:` in legacy `subject` strings.
+fn dedupe_repeated_conventional_prefix(subject: &str) -> String {
+    let Some((prefix, rest)) = subject.split_once(':') else {
+        return subject.to_string();
+    };
+    let prefix_no_bang = prefix.strip_suffix('!').unwrap_or(prefix).trim();
+    let commit_type = prefix_no_bang
+        .split_once('(')
+        .map(|(t, _)| t)
+        .unwrap_or(prefix_no_bang);
+    if commit_type.is_empty() {
+        return subject.to_string();
+    }
+    let cleaned_rest = strip_duplicate_type_prefix(rest, commit_type);
+    if cleaned_rest.len() == rest.trim_start().len() {
+        subject.to_string()
+    } else {
+        format!("{}: {}", prefix.trim_end(), cleaned_rest)
+    }
+}
+
+fn classify_json_truncation(err_msg: &str) -> Option<&'static str> {
+    if err_msg.contains("EOF while parsing a string") {
+        Some("incomplete_string")
+    } else if err_msg.contains("EOF while parsing a list") {
+        Some("incomplete_array")
+    } else if err_msg.contains("EOF while parsing an object") {
+        Some("incomplete_object")
+    } else if err_msg.contains("EOF while parsing a value") || err_msg.contains("EOF while parsing")
+    {
+        Some("incomplete_json")
+    } else {
+        None
+    }
 }
 
 fn strip_markdown_code_fence(s: &str) -> &str {

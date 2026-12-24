@@ -105,7 +105,7 @@ pub fn compile_context(
         all_paths.insert(*path);
     }
 
-    let manifest_summary = build_manifest_summary(
+    let mut manifest_summary = build_manifest_summary(
         snapshot,
         &all_paths,
         &file_diffs,
@@ -113,6 +113,15 @@ pub fn compile_context(
         &mut diagnostics,
     );
     stats.total_manifest_files = manifest_summary.total_files;
+
+    // Bound manifest structural digests so they never starve direct diff evidence
+    // (especially under Elevated/High/Critical pressure or 50+ file commits).
+    // Minimal file inventory (status, path, type, language, line stats) is ALWAYS kept.
+    apply_manifest_summary_budget(
+        &mut manifest_summary,
+        available_tokens,
+        budget.max_serialized_bytes,
+    );
 
     // 4. Handle genuinely empty staged diffs explicitly.
     if all_paths.is_empty() {
@@ -2327,6 +2336,61 @@ fn interleave_symbols_by_file(candidates: &mut Vec<SymbolCandidate>) {
     }
 }
 
+fn apply_manifest_summary_budget(
+    manifest: &mut ManifestSummary,
+    available_tokens: u64,
+    max_serialized_bytes: usize,
+) {
+    // Under tight budgets, keep only minimal staged inventory in the manifest so
+    // direct diff evidence retains protected headroom.
+    if available_tokens < 2_400 || max_serialized_bytes < 10_000 {
+        for entry in &mut manifest.entries {
+            entry.top_changed_symbols.clear();
+            entry.key_imports.clear();
+        }
+        return;
+    }
+
+    // Cap optional structural-digest overhead in the manifest to <= 20% of available
+    // evidence budget, prioritizing deletions/renames, public API changes, and larger diffs.
+    let cap_bytes =
+        (max_serialized_bytes / 5).min((available_tokens as usize).saturating_mul(4) / 5);
+    let mut order: Vec<usize> = (0..manifest.entries.len()).collect();
+    order.sort_by(|&a, &b| {
+        let ea = &manifest.entries[a];
+        let eb = &manifest.entries[b];
+        let score = |e: &ManifestSummaryEntry| {
+            let del_ren = matches!(e.status, FileStatus::Deleted | FileStatus::Renamed);
+            let cfg = is_config_or_migration(&e.path);
+            let mag = e.additions.unwrap_or(0) + e.deletions.unwrap_or(0);
+            (
+                del_ren,
+                cfg,
+                e.is_public_api_change,
+                e.changed_symbol_count,
+                mag,
+            )
+        };
+        score(eb)
+            .cmp(&score(ea))
+            .then_with(|| ea.path.cmp(&eb.path))
+    });
+
+    let mut used = 0usize;
+    for idx in order {
+        let entry = &mut manifest.entries[idx];
+        let sym_bytes: usize = entry.top_changed_symbols.iter().map(|s| s.len() + 2).sum();
+        let imp_bytes: usize = entry.key_imports.iter().map(|s| s.len() + 2).sum();
+        let cost = sym_bytes + imp_bytes + if sym_bytes + imp_bytes > 0 { 16 } else { 0 };
+        if used.saturating_add(cost) <= cap_bytes {
+            used += cost;
+        } else {
+            entry.top_changed_symbols.clear();
+            entry.key_imports.clear();
+        }
+    }
+}
+
 fn file_content_rank(path: &RepoPath) -> u8 {
     let raw = String::from_utf8_lossy(path.as_bytes());
     let lower = raw.to_ascii_lowercase();
@@ -2431,7 +2495,11 @@ fn build_partial_hunk(
         is_partial,
         omitted_ranges,
         lines: selected_lines,
-        evidence_category: EvidenceCategory::DirectDiff,
+        evidence_category: if is_partial {
+            EvidenceCategory::PartialDiff
+        } else {
+            EvidenceCategory::DirectDiff
+        },
     };
     Some((partial, cur_bytes, cur_tokens))
 }

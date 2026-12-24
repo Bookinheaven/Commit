@@ -91,6 +91,8 @@ pub struct ConventionConfig {
     pub allowed_types: Vec<String>,
     pub allow_scope: bool,
     pub require_scope: bool,
+    #[serde(default)]
+    pub scope_aliases: std::collections::BTreeMap<String, String>,
     pub allow_breaking_change_marker: bool,
     pub require_breaking_footer_for_bang: bool,
     pub required_footer_tokens: Vec<String>,
@@ -115,6 +117,7 @@ impl ConventionConfig {
             allowed_types: rules.allowed_types.clone(),
             allow_scope: rules.allow_scope,
             require_scope: rules.require_scope,
+            scope_aliases: rules.scope_aliases.clone(),
             allow_breaking_change_marker: rules.allow_breaking_change_marker,
             require_breaking_footer_for_bang: rules.require_breaking_footer_for_bang,
             required_footer_tokens: rules.required_footer_tokens.clone(),
@@ -133,6 +136,7 @@ impl ConventionConfig {
             allowed_types: self.allowed_types.clone(),
             allow_scope: self.allow_scope,
             require_scope: self.require_scope,
+            scope_aliases: self.scope_aliases.clone(),
             allow_breaking_change_marker: self.allow_breaking_change_marker,
             require_breaking_footer_for_bang: self.require_breaking_footer_for_bang,
             required_footer_tokens: self.required_footer_tokens.clone(),
@@ -587,6 +591,7 @@ pub fn resolve_effective_config(
         include_body: base.generation.include_body,
         temperature: base.generation.temperature,
         developer_context: base.generation.default_developer_context.clone(),
+        revision: None,
     };
     if let Some(rc) = &repo_cfg
         && let Some(rg) = &rc.generation

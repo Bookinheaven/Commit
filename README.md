@@ -1,34 +1,53 @@
 # Commit
 
-**Commit** is a local-first, AI-powered Git commit-message assistant written in Rust. It analyzes the changes staged in Git, builds an evidence-grounded context, generates commit-message candidates using a locally running Ollama model, and validates the results against the selected commit convention.
+**Local-first, evidence-grounded AI Git commit assistant and human-approved Git workflow tool written in Rust.**
 
-Commit is a message assistant—not a Git commit executor. You review the generated message and run `git commit` yourself.
+Commit reads only your **staged** Git index, enriches diffs with Tree-sitter structural analysis, generates commit-message candidates via a local [Ollama](https://ollama.com) instance, validates structure and evidence references deterministically, and executes Git operations (`commit`, `push`, `commit-push`, clean `merge`) **only after explicit human approval** bound to the exact repository state.
 
-## Features
+> **No silent mutations. No cloud fallback. No automatic model downloads.**  
+> Every generated message is marked for human review, and every Git state change requires explicit confirmation.
 
-- **Staged changes only:** analyzes the Git index, not unstaged edits or untracked files.
-- **Structured diff processing:** parses file changes and unified diff hunks, with large raw diffs spooled to temporary storage.
-- **Structural analysis:** uses Tree-sitter for Rust, JavaScript, TypeScript/TSX, and Python.
-- **Evidence-based context:** selects relevant diffs, symbols, and relationships within a configurable preliminary budget, while recording omissions.
-- **Local Ollama integration:** discovers installed and loaded models and streams generation responses.
-- **Resource-aware policies:** considers available hardware telemetry, model metadata, and runtime resource pressure.
-- **Commit conventions:** supports Conventional Commits and configurable custom rules.
-- **Candidate validation:** checks structure, convention compliance, and evidence references. Semantic correctness still requires human review.
-- **Safe execution:** supports cancellation, snapshot invalidation checks, and checkpoint-based recovery.
-- **Text and JSON output:** suitable for interactive terminal use and scripting.
+---
+
+## Highlights
+
+- **Staged changes only** — reads the Git index and staged object IDs; unstaged edits and untracked files are never analyzed as staged evidence.
+- **Hybrid diff & AST pipeline** — streaming unified-diff parsing (spools large raw diffs to temporary storage) paired with selective **Tree-sitter** extraction for **Rust**, **JavaScript**, **TypeScript/TSX**, and **Python**.
+- **Coverage-preserving context & hierarchical mode** — supports single-pass generation (`--strategy single`) and sequential hierarchical analysis (`--strategy hierarchical`) for large multi-module or deletion-heavy changes, with explicit omission tracking.
+- **Schema-constrained structured output** — convention-aware JSON Schema validation (including Conventional Commit `scope` constraints), typed truncation detection with a single bounded compact retry, and capability-aware `think: false` handling for thinking-capable Ollama models.
+- **Interactive terminal UI (`commit tui`)** — keyboard-first Ratatui interface with responsive two-column overview, color-coded diff stats, live spinner and formatted stream preview, candidate comparison, multiline feedback-guided regeneration, clipboard copy, checkpoint recovery, and commit/push confirmation screens.
+- **Thermal-aware execution & checkpoints** — monitors the host CPU package sensor (preferring `x86_pkg_temp` / `coretemp` / `k10temp` / `cpu-thermal` over generic ACPI zones) during active inference. If CPU temperature reaches the configured stop threshold (`95.0°C` default), Commit pauses, cancels the active stream to cool down to the hysteresis threshold (`85.0°C` default), verifies the staged snapshot is unchanged, and restarts the stage automatically — retaining atomic BLAKE3-verified JSON checkpoints if cooldown times out or cycles are exhausted.
+- **Human-approved Git workflows (`commit git`)** — explicit `status`, `branches`, `commit`, `push`, `commit-push` (two separate approvals), and clean `merge` (guarded by non-mutating `git merge-tree --write-tree` preflight).
+- **Scriptable text & JSON output** — clean machine-readable JSON on `stdout`, diagnostics on `stderr`, plus `--dry-run-plan` and `--dry-run` inspection modes.
+
+---
+
+## How It Works
+
+```mermaid
+flowchart LR
+    A["Staged Git Index"] --> B["Snapshot Engine"]
+    B --> C["Diff Parser + Tree-sitter"]
+    C --> D["Context Compiler"]
+    D --> E["Policy & Model Router"]
+    E --> F["Local Ollama Stream"]
+    F --> G["Strict JSON Parser & Validator"]
+    G --> H["Review (TUI / CLI)"]
+    H -->|"Explicit Approval Only"| I["git commit / push / merge"]
+```
+
+1. **Snapshot & analysis** operate strictly on staged Git blobs (never working-tree files for staged content).
+2. **Preliminary policy → context compilation → model capability check → final policy** runs acyclically before inference.
+3. **Validation** separates hard errors (`Invalid`) from advisory warnings (`ValidWithWarnings`). Even `Valid` candidates require human review before committing.
+
+---
 
 ## Requirements
 
-For a source installation, you need:
-
-- Git.
-- A stable Rust toolchain with Cargo (the project uses Rust Edition 2024).
-- Ollama installed and running locally for AI generation.
-- At least one model already installed in Ollama.
-
-The snapshot and diagnostic commands do not require a working Ollama installation. Generation does.
-
-Check the tools:
+- **Git**
+- **Stable Rust toolchain + Cargo** (Edition `2024`)
+- **Ollama** running locally (required for `generate` / `tui` generation; `snapshot`, `models`, `config`, `doctor`, and `git status|branches` work without inference)
+- **At least one local model** installed in Ollama
 
 ```bash
 rustc --version
@@ -38,269 +57,251 @@ ollama --version
 ollama list
 ```
 
-Commit does not automatically download, load, or unload models. Install Ollama models yourself when needed. For example, to install a model manually:
+Commit never downloads, loads, or unloads models automatically. Pull a model manually if you do not already have one:
 
 ```bash
 ollama pull qwen2.5-coder:3b
 ```
 
-Use a model already present in `ollama list` if you do not want to download anything.
+---
 
-## Replacing the legacy Python version
+## Installation
 
-The Rust application installs an executable also named `commit`. Remove or disable the old Python launcher before installing the Rust binary; otherwise your shell may continue to run the old executable because of `PATH` ordering.
-
-### 1. Find every existing `commit` executable
-
-Run:
-
-```bash
-type -a commit
-command -v commit
-```
-
-If the command resolves to a symlink or script, inspect it before removing anything:
-
-```bash
-ls -l "$(command -v commit)"
-readlink -f "$(command -v commit)"
-file "$(readlink -f "$(command -v commit)")"
-```
-
-Remove the old installation using the same method that installed it (for example, its package manager), or remove its dedicated launcher only after confirming that it belongs to the legacy Python application.
-
-The previous development setup used a dedicated virtual environment at:
-
-```text
-~/.local/share/commit-ai/venv
-```
-
-That path may not exist on every machine. Delete it only after verifying that it is the old Commit application's private environment and that no other application uses it. Do not delete a shared Python environment.
-
-For example, **only if inspection confirms these are the legacy Commit-owned paths**, remove the old launcher and its dedicated virtual environment:
-
-```bash
-rm -f ~/.local/bin/commit
-rm -rf ~/.local/share/commit-ai/venv
-```
-
-If your old launcher is somewhere else, use its actual path instead. Do not run these commands blindly.
-
-### 2. Preserve the legacy Python configuration
-
-The old Python application may have created:
-
-```text
-~/.config/commit/config.toml
-```
-
-The Rust application uses the same default config filename but a different schema. The Rust CLI intentionally refuses to silently interpret or overwrite an incompatible legacy file.
-
-No automatic migration is provided. Back up the old file by moving it aside before initializing the Rust configuration:
-
-```bash
-if [ -f "$HOME/.config/commit/config.toml" ]; then
-  backup="$HOME/.config/commit/config.toml.python-backup.$(date +%Y%m%d-%H%M%S)"
-  mv "$HOME/.config/commit/config.toml" "$backup"
-  printf 'Legacy config preserved at: %s\n' "$backup"
-fi
-```
-
-This preserves the old settings for reference but does not import them into the Rust application. Do not delete the backup until you are certain you no longer need it.
-
-### 3. Install the Rust application
-
-From the root of this Rust repository—the directory containing `Cargo.toml` and `Cargo.lock`—run:
+### From source
 
 ```bash
 cargo install --path . --locked
 ```
 
-Cargo normally installs the executable to:
-
-```text
-~/.cargo/bin/commit
-```
-
-Make sure that directory is on your `PATH`. For the current Bash session:
+Cargo installs the binary to `~/.cargo/bin/commit`. Ensure `~/.cargo/bin` is on your `PATH`:
 
 ```bash
 export PATH="$HOME/.cargo/bin:$PATH"
 ```
 
-To make the change permanent, add that export to the startup file for your shell, then open a new terminal.
-
-### 4. Verify the Rust executable is selected
-
-Run:
-
-```bash
-type -a commit
-command -v commit
-commit --help
-commit doctor
-```
-
-The resolved executable should be the Rust installation under `~/.cargo/bin/commit`, not the old Python launcher. If another executable appears first, correct your `PATH` or remove the confirmed legacy launcher.
-
-### 5. Initialize Rust configuration
-
-After the legacy config has been backed up:
-
-```bash
-commit config init
-commit config show
-```
-
-The default resource profile is **Balanced**. Configuration is stored in the platform's user configuration directory. On Linux, the default is `$XDG_CONFIG_HOME/commit/config.toml` when `XDG_CONFIG_HOME` is set, otherwise `~/.config/commit/config.toml`.
-
-## Build and install from source
-
-To build without installing:
+To build without installing globally:
 
 ```bash
 cargo build --release
+# Binary: target/release/commit
 ```
 
-The executable is:
-
-```text
-target/release/commit
-```
-
-To install or update the Cargo-managed executable from the current checkout:
+To update an existing Cargo-managed installation from this checkout:
 
 ```bash
 cargo install --path . --locked --force
 ```
 
-Use `--force` only when intentionally replacing an existing Cargo-managed installation with the build from this checkout.
-
-## Usage
-
-### Inspect staged changes
+### Verify installation
 
 ```bash
-commit snapshot
-commit snapshot --format json
-```
-
-### Discover local models
-
-```bash
-commit models
-commit models --format json
-```
-
-This is read-only. It does not download or load models.
-
-### Check the environment
-
-```bash
+commit --version
 commit doctor
-commit doctor --format json
-```
-
-### Generate a commit-message candidate
-
-```bash
-commit generate --model qwen2.5-coder:3b --count 1
-```
-
-Generate using the configured model and profile:
-
-```bash
-commit generate
-```
-
-Choose a resource profile or output format:
-
-```bash
-commit generate --profile balanced --format text
-commit generate --profile quality --format json
-```
-
-Provide additional developer context:
-
-```bash
-commit generate --context "This change is part of the authentication refactor"
-```
-
-Generate more than one candidate explicitly:
-
-```bash
-commit generate --model qwen2.5-coder:3b --count 3
-```
-
-Candidate generation is sequential. Commit does not automatically rank candidates by an invented quality score.
-
-### Configuration
-
-```bash
-commit config show
 commit config init
 ```
 
-Repository-specific configuration can be stored in `.commit.toml`. Repository settings may tighten permitted limits but cannot override application safety and privacy restrictions.
+<details>
+<summary><strong>Upgrading from the legacy Python version</strong></summary>
 
-For command-specific options, use:
+The Rust executable is also named `commit`. Remove or disable any legacy Python launcher first so `PATH` resolves to `~/.cargo/bin/commit`.
+
+1. **Locate existing `commit` executables:**
+   ```bash
+   type -a commit
+   ls -l "$(command -v commit)"
+   readlink -f "$(command -v commit)"
+   ```
+   Remove the old installation via its package manager, or delete its launcher only after verifying it belongs to the legacy Python tool. (Earlier dev setups used `~/.local/bin/commit` and a dedicated venv at `~/.local/share/commit-ai/venv` — verify before removing.)
+
+2. **Back up incompatible legacy config** (`~/.config/commit/config.toml` uses a different schema; Commit refuses to overwrite or misinterpret it):
+   ```bash
+   if [ -f "$HOME/.config/commit/config.toml" ]; then
+     mv "$HOME/.config/commit/config.toml" \
+       "$HOME/.config/commit/config.toml.python-backup.$(date +%Y%m%d-%H%M%S)"
+   fi
+   ```
+
+3. **Install & initialize Rust config:**
+   ```bash
+   cargo install --path . --locked
+   commit --version
+   commit config init
+   commit config show
+   ```
+
+</details>
+
+---
+
+## Quick Start
+
+Stage your changes as usual, then launch the interactive TUI or generate headlessly:
 
 ```bash
-commit --help
-commit generate --help
-commit config --help
+git add -p
+commit tui
 ```
 
-## Output and validation
+Or run headless:
 
-Text mode prints the commit-message candidate in a copy-friendly form. Diagnostics and review warnings are written separately to standard error where applicable. JSON mode is intended for scripts and emits structured output on standard output.
+```bash
+commit generate --model qwen2.5-coder:3b
+```
 
-A candidate marked `Valid` has passed the implemented structural, convention, and evidence-reference checks. It is **not proof of semantic correctness**. Review every generated message before using it, especially claims about behavior changes, breaking changes, tests, security, and performance.
+---
 
-## Safety and privacy
+## Interactive Terminal UI (`commit tui`)
 
-- Commit reads staged Git state and staged Git objects for analysis.
-- Unstaged changes and untracked files are not included as staged evidence.
-- Commit does not run `git add`, `git reset`, `git commit`, or `git push`.
-- Local Ollama is the initial inference provider. There is no silent cloud fallback.
-- Commit does not download models automatically.
-- Repository content is treated as untrusted input when constructing prompts.
-- Checkpoints avoid storing raw diffs, source blobs, and rendered prompts by default.
-- Hardware telemetry is observational; Commit cannot enforce operating-system or GPU memory/temperature limits.
+```bash
+commit tui
+commit tui --path /path/to/repository
+```
 
-## Current limitations
+| Screen / Action | Key(s) | Description |
+|---|---|---|
+| Overview | `Enter` / `g` | Generate commit-message candidate(s) from staged changes |
+| Overview / Review | `m` | Open local model selector |
+| Overview / Paused / Error | `R` | Open checkpoint recovery screen |
+| Generation | `p` / `P` | Graceful pause / cancel-and-pause (saves checkpoint) |
+| Review | `↑`/`k`, `↓`/`j` | Navigate generated candidates |
+| Review | `PgUp`/`K`, `PgDn`/`J` | Scroll candidate message & diagnostics |
+| Review | `c` | Copy full commit message (subject + body + footers) |
+| Review | `r` | Open multiline **Regenerate With Feedback** (`Enter` newline, `Ctrl+S`/`Alt+Enter` submit) |
+| Review | `C` | Preview & explicitly confirm `git commit` |
+| Review | `U` | Commit and push with **two separate approvals** |
+| Recovery | `Enter`/`r`, `d` | Resume selected eligible checkpoint / discard (asks confirm) |
+| Global | `Esc`, `Ctrl+C`, `?`, `q` | Back/cancel, force cancel (or quit when idle), help, quit |
 
-- The current interface is a headless CLI; an interactive TUI and first-run onboarding are not yet included.
-- Ollama is the implemented provider; remote/cloud providers are not part of the current local-first workflow.
-- Detailed hardware telemetry is strongest on Linux with NVIDIA tooling. Other platforms and GPU vendors may report partial or unsupported observations.
-- Structural parsing currently supports Rust, JavaScript, TypeScript/TSX, and Python. Other languages remain represented by their diff evidence without AST enrichment.
-- Token estimates used during preliminary context compilation are approximate. Actual provider-reported token usage can be higher because prompts and model chat templates add overhead.
-- Deterministic validation cannot establish the semantic truth of generated descriptions.
-- The real-model smoke tests are environment-dependent; mock-based automated tests remain the reproducible baseline.
+---
 
-## Uninstalling the Rust version
+## CLI Reference
 
-If installed using `cargo install`, remove the Rust executable with:
+| Command | Purpose |
+|---|---|
+| `commit tui [--path <DIR>]` | Launch interactive Ratatui interface |
+| `commit generate [OPTIONS]` | Generate candidate(s) without mutating Git state |
+| `commit snapshot [--format text\|json]` | Inspect staged Git snapshot without calling AI models |
+| `commit models [--format text\|json]` | List local Ollama availability, installed, and loaded models (read-only) |
+| `commit config [show\|init]` | Inspect effective config or write default TOML config |
+| `commit doctor [--format text\|json]` | Run sanitized Git, Ollama, hardware, and config diagnostics |
+| `commit git <SUBCOMMAND>` | Read-only inspection or human-approved Git operations |
+
+### Common `commit generate` options
+
+| Option | Default | Values / Notes |
+|---|---|---|
+| `--path <PATH>` | `.` | Path inside the target Git repository |
+| `--model <MODEL>` | configured | Explicitly pin a local Ollama model ID |
+| `--profile <PROFILE>` | `balanced` | `simple`, `balanced`, `quality` (controls budgets/effort, not writing style) |
+| `--style <STYLE>` | `detailed` | `detailed` (subject + overview + bullets) or `concise` |
+| `--convention <CONV>` | `conventional` | `conventional` (Conventional Commits) or `custom` |
+| `--strategy <STRATEGY>` | `single` | `single` or `hierarchical` (sequential analysis for large changes) |
+| `--count <1-5>` | `1` | Sequential candidate count (no invented ranking score) |
+| `--context <TEXT>` | none | Optional developer note (isolated from untrusted repo content) |
+| `--dry-run-plan` | off | Print planned analysis units, estimated input tokens, and limits without inference |
+| `--format <FORMAT>` | `text` | `text` or `json` |
+
+Examples:
+
+```bash
+# Preview strategy and estimated prompt size with zero model calls
+commit generate --strategy hierarchical --dry-run-plan --format json
+
+# Generate a concise commit message with explicit context
+commit generate --style concise --context "Part of the auth token refactor"
+
+# Generate 3 sequential candidates as machine-readable JSON
+commit generate --model qwen2.5-coder:3b --count 3 --format json
+```
+
+### Human-approved Git workflows (`commit git`)
+
+Read-only inspection:
+
+```bash
+commit git status
+commit git status --format json
+commit git branches --format json
+```
+
+State-changing commands require interactive confirmation or `--yes`, support `--dry-run` with zero mutations, and refuse non-interactive execution without `--yes`:
+
+```bash
+commit git commit --message "feat(auth): add token refresh" --dry-run
+commit git commit --message-file message.txt
+commit git push --remote origin --branch main
+commit git commit-push --message "feat(auth): add token refresh"
+commit git merge feature-branch --dry-run
+commit git merge feature-branch
+```
+
+- `commit` commits **only** the existing staged index (no auto-staging, `--amend`, or `--no-verify`).
+- `push` uses ordinary non-force fast-forward semantics only.
+- `commit-push` requires **separate approvals** for commit and push; cancelling or failing push preserves the local commit.
+- `merge` runs a non-mutating `git merge-tree --write-tree` preflight first and rejects dirty working trees, unfinished operations, unrelated histories, and conflicting merges.
+
+---
+
+## Configuration
+
+Commit uses schema-versioned TOML configuration:
+
+- **Global config (Linux):** `$XDG_CONFIG_HOME/commit/config.toml` (defaults to `~/.config/commit/config.toml`)
+- **Repository override:** `.commit.toml` inside the repository root
+- **Precedence:** `hard safety limits > global config > .commit.toml`  
+  Repository overrides may tighten resource/privacy limits but can **never** weaken safety ceilings, enable remote endpoints, or disable secret scanning.
+
+```bash
+commit config init
+commit config show --format json
+```
+
+---
+
+## Validation, Safety & Privacy
+
+- **Deterministic validation ≠ semantic truth:** `Valid` means structural, convention, and evidence-reference checks passed — always review claims about behavior, breaking changes, tests, security, and performance.
+- **No destructive Git operations:** Commit never runs force push (`--force` / `--force-with-lease`), hard reset, `git clean`, `--no-verify`, `--amend`, automatic staging/unstaging, automatic conflict resolution, rebase, stash/pop, cherry-pick, or LLM-generated shell commands.
+- **Repository-state locking:** Mutating operations verify a repository-state fingerprint and acquire an exclusive `.commit-workflow.lock`.
+- **Credential & temp-file hygiene:** Git diagnostics redact embedded URL credentials; temporary message files use `0600` permissions on Unix and are cleaned up automatically.
+- **Prompt isolation & checkpoints:** Repository content is marked as untrusted input. Checkpoints use atomic JSON writes with BLAKE3 integrity verification and avoid storing raw diffs, source blobs, or rendered prompts by default.
+- **Honest external limits:** Commit enforces its own context, concurrency, timeout, and scheduling budgets. Server-side GPU VRAM, OS throttling, and Ollama termination after HTTP stream disconnect are **best-effort / observational** only.
+
+---
+
+## Current Limitations
+
+- **Single provider:** Local Ollama is the currently implemented inference provider; remote/cloud providers are not part of this local-first workflow.
+- **Language coverage:** Tree-sitter structural enrichment currently supports Rust, JavaScript, TypeScript/TSX, and Python. Other languages remain represented by diff evidence without AST enrichment.
+- **Approximate token estimates:** Preliminary context-budgeting uses character-based heuristics; actual provider-reported counts can be higher due to chat templates and system framing.
+- **Platform telemetry:** Hardware/thermal telemetry is strongest on Linux (with `nvidia-smi` for NVIDIA GPUs and sysfs thermal zones). Other platforms may report partial or unavailable readings.
+- **Large single-pass diffs:** Very large diffs may truncate under smaller output budgets; use `--strategy hierarchical` or `--profile quality` when needed.
+- **Default model selection:** No universal winner has been locked across all hardware — pin your preferred local model via `--model` or config.
+
+---
+
+## Development
+
+```bash
+cargo fmt --check
+cargo check --all-targets
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+Run reproducible benchmark validation checks (synthetic fixtures only, no model downloads):
+
+```bash
+python3 -m unittest benchmarks/tests/test_m3_6_extractor.py -v
+python3 -m benchmarks.validate_benchmarks
+```
+
+---
+
+## Uninstall
 
 ```bash
 cargo uninstall commit
 ```
 
-This removes the Cargo-installed executable. It does not remove configuration, legacy backups, Ollama, or downloaded models.
-
-To remove Rust configuration, inspect the actual config directory first and delete only the Commit Rust configuration files you no longer need. Do not remove legacy backups unless you are certain they are no longer required.
-
-## Development checks
-
-Run the project checks from the repository root:
-
-```bash
-cargo fmt --check
-cargo check
-cargo clippy --all-targets -- -D warnings
-cargo test
-```
-
-## License
-
-Add the project's chosen license and license file here before publishing or distributing the repository.
+This removes only the Cargo-installed executable. It leaves your configuration, legacy backups, Ollama installation, and downloaded models intact.

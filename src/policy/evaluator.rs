@@ -226,11 +226,48 @@ pub fn assess_resource_pressure(
     effective_gpu_temp_stop_c: f64,
     now: SystemTime,
 ) -> (ResourcePressureLevel, Vec<String>, Vec<String>) {
+    assess_resource_pressure_for_model(assessment, hard, effective_gpu_temp_stop_c, None, now)
+}
+
+/// Evaluate system resource pressure while distinguishing the target model's own resident
+/// GPU VRAM allocation from unrelated external GPU contention.
+///
+/// The target model's memory is still genuinely consumed: free VRAM is always checked
+/// against conservative KV-cache/inference headroom floors (`256 MiB` warn, `128 MiB` critical)
+/// even when the target model is already resident.
+pub fn assess_resource_pressure_for_model(
+    assessment: &EnvironmentAssessment,
+    hard: &HardSafetyLimits,
+    effective_gpu_temp_stop_c: f64,
+    target_model: Option<&str>,
+    now: SystemTime,
+) -> (ResourcePressureLevel, Vec<String>, Vec<String>) {
+    const MIB: u64 = 1024 * 1024;
+    const RESIDENT_KV_WARN_BYTES: u64 = 256 * MIB;
+    const RESIDENT_KV_CRITICAL_BYTES: u64 = 128 * MIB;
+
     let rt = &assessment.runtime;
     let mut warnings = Vec::new();
     let mut reasons = Vec::new();
     let mut level = ResourcePressureLevel::Normal;
     let mut any_observation = false;
+
+    let resident_target_vram_bytes: u64 = match (target_model, &assessment.ollama) {
+        (Some(target), Some(ollama)) if !target.trim().is_empty() => ollama
+            .loaded_models
+            .iter()
+            .filter(|m| m.name.eq_ignore_ascii_case(target.trim()))
+            .filter_map(|m| m.size_vram_bytes)
+            .sum(),
+        _ => 0,
+    };
+    if resident_target_vram_bytes > 0 {
+        reasons.push(format!(
+            "target model '{}' already occupies ~{} MiB resident VRAM (observed; excluded from external contention check only, still counted against free headroom)",
+            target_model.unwrap_or(""),
+            resident_target_vram_bytes / MIB
+        ));
+    }
 
     if rt.is_stale(now, hard.max_telemetry_age) {
         warnings.push(
@@ -264,31 +301,82 @@ pub fn assess_resource_pressure(
 
     if let Some(cpu_temp) = rt.cpu_temperature_c.value {
         any_observation = true;
+        let sensor = rt
+            .cpu_temperature_c
+            .source
+            .as_deref()
+            .unwrap_or("unknown sensor");
         if cpu_temp >= hard.cpu_temp_stop_c {
             level = max_pressure(level, ResourcePressureLevel::Critical);
             reasons.push(format!(
-                "CPU temperature ({cpu_temp:.1}C) reached stop threshold ({:.1}C)",
+                "CPU temperature ({cpu_temp:.1}C from {sensor}) reached stop threshold ({:.1}C)",
                 hard.cpu_temp_stop_c
             ));
         } else if cpu_temp >= hard.cpu_temp_warn_c {
             level = max_pressure(level, ResourcePressureLevel::Elevated);
             warnings.push(format!(
-                "CPU temperature ({cpu_temp:.1}C) reached warning threshold ({:.1}C)",
+                "CPU temperature ({cpu_temp:.1}C from {sensor}) reached warning threshold ({:.1}C)",
                 hard.cpu_temp_warn_c
             ));
         }
+    } else {
+        warnings.push(
+            "CPU temperature sensor unavailable; CPU thermal stop threshold cannot be enforced from CPU telemetry"
+                .to_string(),
+        );
     }
 
     for gpu in &rt.gpus {
         if let Some(avail_vram) = gpu.available_vram_bytes.value {
             any_observation = true;
-            if avail_vram < hard.min_free_vram_bytes {
+            if resident_target_vram_bytes > 0 {
+                // Separate target model residency from external GPU consumption while
+                // still guarding against genuinely exhausted VRAM for KV cache / inference.
+                let external_used_vram = gpu
+                    .used_vram_bytes
+                    .value
+                    .map(|used| used.saturating_sub(resident_target_vram_bytes));
+                let avail_excl_target = external_used_vram.and_then(|ext| {
+                    gpu.used_vram_bytes
+                        .value
+                        .map(|u| (u + avail_vram).saturating_sub(ext))
+                });
+
+                if avail_vram < RESIDENT_KV_CRITICAL_BYTES {
+                    level = max_pressure(level, ResourcePressureLevel::Critical);
+                    reasons.push(format!(
+                        "GPU #{} remaining free VRAM ({} MiB) is below critical KV-cache headroom ({} MiB) with target model resident",
+                        gpu.index,
+                        avail_vram / MIB,
+                        RESIDENT_KV_CRITICAL_BYTES / MIB
+                    ));
+                } else if avail_vram < RESIDENT_KV_WARN_BYTES {
+                    level = max_pressure(level, ResourcePressureLevel::Elevated);
+                    warnings.push(format!(
+                        "GPU #{} remaining free VRAM ({} MiB) is below recommended KV-cache headroom ({} MiB) with target model resident",
+                        gpu.index,
+                        avail_vram / MIB,
+                        RESIDENT_KV_WARN_BYTES / MIB
+                    ));
+                }
+                if let Some(avail_ext) = avail_excl_target
+                    && avail_ext < hard.min_free_vram_bytes
+                {
+                    level = max_pressure(level, ResourcePressureLevel::Elevated);
+                    warnings.push(format!(
+                        "GPU #{} external VRAM usage leaves only {} MiB excluding target model (below {} MiB threshold)",
+                        gpu.index,
+                        avail_ext / MIB,
+                        hard.min_free_vram_bytes / MIB
+                    ));
+                }
+            } else if avail_vram < hard.min_free_vram_bytes {
                 level = max_pressure(level, ResourcePressureLevel::Elevated);
                 warnings.push(format!(
-                    "GPU #{} available VRAM ({} MiB) is below threshold ({} MiB)",
+                    "GPU #{} available VRAM ({} MiB) is below threshold ({} MiB) (target model not reported resident)",
                     gpu.index,
-                    avail_vram / (1024 * 1024),
-                    hard.min_free_vram_bytes / (1024 * 1024)
+                    avail_vram / MIB,
+                    hard.min_free_vram_bytes / MIB
                 ));
             }
         }
@@ -324,13 +412,25 @@ pub fn evaluate_preliminary_policy(
     assessment: &EnvironmentAssessment,
     now: SystemTime,
 ) -> PreliminaryPolicy {
+    evaluate_preliminary_policy_for_model(inputs, assessment, None, now)
+}
+
+/// Derive a [`PreliminaryPolicy`] optionally accounting for the selected model's already-resident
+/// GPU VRAM allocation so self-residency is not misclassified as external GPU contention.
+pub fn evaluate_preliminary_policy_for_model(
+    inputs: &EffectivePolicyInputs,
+    assessment: &EnvironmentAssessment,
+    target_model: Option<&str>,
+    now: SystemTime,
+) -> PreliminaryPolicy {
     let (resolved, mut warnings, mut reasons) = resolve_effective_preferences(inputs);
     let base = baseline_for(resolved.profile);
 
-    let (pressure_level, p_warnings, p_reasons) = assess_resource_pressure(
+    let (pressure_level, p_warnings, p_reasons) = assess_resource_pressure_for_model(
         assessment,
         &inputs.hard_limits,
         resolved.gpu_temp_stop_c,
+        target_model,
         now,
     );
     warnings.extend(p_warnings);

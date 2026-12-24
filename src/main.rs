@@ -80,6 +80,12 @@ impl From<StyleArg> for MessageStyle {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum StrategyArg {
+    Single,
+    Hierarchical,
+}
+
 #[derive(Parser)]
 #[command(
     name = "commit",
@@ -122,6 +128,12 @@ enum Commands {
         /// Commit message detail style (default: detailed).
         #[arg(long, value_enum)]
         style: Option<StyleArg>,
+        /// Execution strategy (single-pass default or sequential hierarchical analysis).
+        #[arg(long, value_enum, default_value_t = StrategyArg::Single)]
+        strategy: StrategyArg,
+        /// Print the dry-run analysis plan without calling any AI model.
+        #[arg(long)]
+        dry_run_plan: bool,
         /// Output format.
         #[arg(long, value_enum, default_value_t = FormatArg::Text)]
         format: FormatArg,
@@ -158,6 +170,90 @@ enum Commands {
         #[arg(long, default_value = ".")]
         path: PathBuf,
         /// Output format.
+        #[arg(long, value_enum, default_value_t = FormatArg::Text)]
+        format: FormatArg,
+    },
+    /// Human-approved Git workflow operations (status, branches, commit, push, commit-push, merge).
+    Git {
+        #[command(subcommand)]
+        action: GitCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum GitCommands {
+    /// Inspect read-only repository status, remotes, divergence, and recent commits.
+    Status {
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        #[arg(long, value_enum, default_value_t = FormatArg::Text)]
+        format: FormatArg,
+    },
+    /// List local branches with upstream and ahead/behind counts.
+    Branches {
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        #[arg(long, value_enum, default_value_t = FormatArg::Text)]
+        format: FormatArg,
+    },
+    /// Create a Git commit from the existing staged index (requires explicit approval).
+    Commit {
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        #[arg(long, conflicts_with = "message_file")]
+        message: Option<String>,
+        #[arg(long, conflicts_with = "message")]
+        message_file: Option<PathBuf>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long, value_enum, default_value_t = FormatArg::Text)]
+        format: FormatArg,
+    },
+    /// Push existing local commits without force flags (requires explicit approval).
+    Push {
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        remote: Option<String>,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long, value_enum, default_value_t = FormatArg::Text)]
+        format: FormatArg,
+    },
+    /// Commit staged changes and then separately approve pushing the new commit.
+    CommitPush {
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        #[arg(long, conflicts_with = "message_file")]
+        message: Option<String>,
+        #[arg(long, conflicts_with = "message")]
+        message_file: Option<PathBuf>,
+        #[arg(long)]
+        remote: Option<String>,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long, value_enum, default_value_t = FormatArg::Text)]
+        format: FormatArg,
+    },
+    /// Merge <source-branch> into the current branch after clean merge-tree preflight.
+    Merge {
+        source_branch: String,
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        yes: bool,
         #[arg(long, value_enum, default_value_t = FormatArg::Text)]
         format: FormatArg,
     },
@@ -344,6 +440,8 @@ async fn async_main(cli: Cli) -> CliOutcome {
             context,
             convention,
             style,
+            strategy,
+            dry_run_plan,
             format,
         } => {
             let overrides = CliOverrides {
@@ -364,6 +462,97 @@ async fn async_main(cli: Cli) -> CliOutcome {
                     };
                 }
             };
+
+            if dry_run_plan {
+                let snap = match SubprocessGitBackend.capture_snapshot(&path) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        return CliOutcome {
+                            exit_code: AppExitCode::NotAGitRepoOrNoChanges,
+                            stdout: String::new(),
+                            stderr: format!("Error: {err}\n"),
+                        };
+                    }
+                };
+                let parsed = match commit::diff::parse_snapshot_diff(&snap) {
+                    Ok(d) => d,
+                    Err(err) => {
+                        return CliOutcome {
+                            exit_code: AppExitCode::GenerationFailed,
+                            stdout: String::new(),
+                            stderr: format!("Error: {err}\n"),
+                        };
+                    }
+                };
+                let analysis =
+                    commit::analysis::analyze_staged_changes(&SubprocessGitBackend, &snap, &parsed);
+                let limits =
+                    commit::hierarchical::HierarchicalBudgetLimits::for_profile(eff.profile);
+                let unit_plan = commit::hierarchical::build_analysis_unit_plan(
+                    &snap, &parsed, &analysis, &limits,
+                );
+                let monitor = commit::environment::ResourceMonitor::new(LocalSystemProbe);
+                let cancel = CancellationToken::new();
+                // Reuse the exact same provider residency probe as runtime so dry-run
+                // and execution agree on effective pressure and max_analysis_units.
+                let dry_provider = build_ollama_provider(&eff).ok();
+                let assessment = monitor
+                    .assess_environment(dry_provider.as_ref(), &cancel)
+                    .await;
+                let now = SystemTime::now();
+                let prelim = commit::policy::evaluate_preliminary_policy_for_model(
+                    &eff.policy_inputs,
+                    &assessment,
+                    eff.preferred_model.as_deref(),
+                    now,
+                );
+                let env_tokens = commit::generation::estimate_prompt_envelope_tokens(
+                    &eff.convention_rules,
+                    &eff.generation_options,
+                    snap.manifest.entries.len().min(32),
+                );
+                let est_prompt_tokens = commit::context::compile_context_with_default_estimator(
+                    &snap,
+                    &parsed,
+                    &analysis,
+                    &prelim
+                        .to_preliminary_budget()
+                        .with_prompt_envelope(env_tokens),
+                )
+                .map(|pkg| pkg.cost.estimated_input_tokens.saturating_add(env_tokens))
+                .unwrap_or_else(|_| (parsed.raw_byte_len / 4).max(1).saturating_add(env_tokens));
+                let plan = commit::hierarchical::build_dry_run_plan(
+                    &unit_plan,
+                    &limits,
+                    prelim.pressure_level,
+                    prelim.max_estimated_input_tokens,
+                    est_prompt_tokens,
+                );
+                let out = match format.into() {
+                    OutputFormat::Json => serde_json::to_string_pretty(&plan).unwrap_or_default(),
+                    OutputFormat::Text => format!(
+                        "Strategy: {:?}\nStaged files: {}\nAnalysis units: {} (max={})\nEstimated requests: {}\nEstimated prompt tokens: {} (approx, not provider-reported)\nMax input tokens: {}\nOperation input budget cap: {}\nOutput budget cap: {}\nPressure: {:?}\nWarnings: {}\nOmissions: {}\n",
+                        plan.strategy,
+                        plan.staged_file_count,
+                        plan.analysis_unit_count,
+                        plan.max_analysis_units,
+                        plan.estimated_request_count,
+                        plan.estimated_prompt_tokens,
+                        plan.max_input_tokens,
+                        plan.estimated_total_input_budget,
+                        plan.estimated_total_output_budget,
+                        plan.pressure_level,
+                        plan.warnings.len(),
+                        plan.known_omissions.len()
+                    ),
+                };
+                return CliOutcome {
+                    exit_code: AppExitCode::Success,
+                    stdout: out,
+                    stderr: String::new(),
+                };
+            }
+
             let provider = match build_ollama_provider(&eff) {
                 Ok(p) => p,
                 Err(msg) => {
@@ -390,6 +579,77 @@ async fn async_main(cli: Cli) -> CliOutcome {
                     .unwrap_or(Duration::ZERO)
                     .as_millis()
             );
+
+            if matches!(strategy, StrategyArg::Hierarchical) {
+                let Some(model_id) = eff.preferred_model.clone() else {
+                    return CliOutcome {
+                        exit_code: AppExitCode::SelectionRequired,
+                        stdout: String::new(),
+                        stderr: "Error: hierarchical strategy requires an explicit --model or preferred_model\n".to_string(),
+                    };
+                };
+                let cp_store = commit::config::default_checkpoint_dir()
+                    .map(commit::supervisor::CheckpointStore::new);
+                let svc = commit::hierarchical::HierarchicalAnalysisService::new(
+                    SubprocessGitBackend,
+                    provider,
+                    commit::environment::ResourceMonitor::new(LocalSystemProbe),
+                    cp_store,
+                );
+                let h_req = commit::hierarchical::HierarchicalAnalysisRequest {
+                    operation_id: op_id,
+                    model_id,
+                    convention_rules: eff.convention_rules.clone(),
+                    options: eff.generation_options.clone(),
+                    limits: commit::hierarchical::HierarchicalBudgetLimits::for_profile(
+                        eff.profile,
+                    ),
+                    policy_inputs: eff.policy_inputs.clone(),
+                };
+                let res = svc.execute(&path, &h_req, &controls, now).await;
+                let exit = if res.final_state == commit::supervisor::OperationState::Completed
+                    && !res.incomplete_coverage
+                {
+                    AppExitCode::Success
+                } else if res.final_state == commit::supervisor::OperationState::Cancelled {
+                    AppExitCode::Cancelled
+                } else if res.final_state == commit::supervisor::OperationState::Invalidated {
+                    AppExitCode::Invalidated
+                } else {
+                    AppExitCode::GenerationFailed
+                };
+                let stdout = match format.into() {
+                    OutputFormat::Json => serde_json::to_string_pretty(&res).unwrap_or_default(),
+                    OutputFormat::Text => {
+                        if let Some(generation) = &res.final_generation
+                            && let Some(cand) = generation.candidates.first()
+                        {
+                            format!(
+                                "{}\n\nUnits: {}/{}  Requests: {}  Tokens: in={} out={}  Incomplete: {}\n",
+                                cand.message.format_plain(),
+                                res.coverage_report.summarized_units,
+                                res.coverage_report.total_units,
+                                res.requests_executed,
+                                res.total_input_tokens,
+                                res.total_output_tokens,
+                                res.incomplete_coverage
+                            )
+                        } else {
+                            String::new()
+                        }
+                    }
+                };
+                let stderr = res
+                    .failure_message
+                    .map(|m| format!("Error: {m}\n"))
+                    .unwrap_or_default();
+                return CliOutcome {
+                    exit_code: exit,
+                    stdout,
+                    stderr,
+                };
+            }
+
             run_generate(
                 SubprocessGitBackend,
                 provider,
@@ -403,6 +663,428 @@ async fn async_main(cli: Cli) -> CliOutcome {
             )
             .await
         }
+        Commands::Git { action } => run_git_command(action),
+    }
+}
+
+fn run_git_command(action: GitCommands) -> CliOutcome {
+    use commit::git_workflow::{
+        ApprovalSource, CommitRequest, GitOperationApproval, GitWorkflowService, MergeRequest,
+        PushRequest, build_preview, inspect_repo_status, list_local_branches, plan_commit,
+        plan_merge, plan_push,
+    };
+    use std::io::IsTerminal;
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let svc = GitWorkflowService;
+
+    let read_message =
+        |msg: Option<String>, msg_file: Option<PathBuf>| -> Result<String, CliOutcome> {
+            match (msg, msg_file) {
+                (Some(m), None) => Ok(m),
+                (None, Some(p)) => std::fs::read_to_string(&p).map_err(|e| CliOutcome {
+                    exit_code: AppExitCode::UsageOrConfigError,
+                    stdout: String::new(),
+                    stderr: format!(
+                        "Error: failed to read message file '{}': {e}\n",
+                        p.display()
+                    ),
+                }),
+                _ => Err(CliOutcome {
+                    exit_code: AppExitCode::UsageOrConfigError,
+                    stdout: String::new(),
+                    stderr: "Error: explicit --message or --message-file is required\n".to_string(),
+                }),
+            }
+        };
+
+    let obtain_approval = |plan: &commit::git_workflow::GitOperationPlan,
+                           yes: bool,
+                           prompt_label: &str|
+     -> Result<GitOperationApproval, CliOutcome> {
+        let preview = build_preview(plan);
+        if yes {
+            return Ok(GitOperationApproval::for_plan(
+                plan,
+                ApprovalSource::ExplicitYesFlag,
+                now_ms,
+            ));
+        }
+        if !std::io::stdin().is_terminal() {
+            return Err(CliOutcome {
+                exit_code: AppExitCode::UsageOrConfigError,
+                stdout: String::new(),
+                stderr: format!(
+                    "Error: explicit human approval is required for '{prompt_label}' in non-interactive mode; re-run with --yes or --dry-run\n"
+                ),
+            });
+        }
+        eprintln!("PREVIEW: {}", preview.summary);
+        for d in &preview.details {
+            eprintln!("  {d}");
+        }
+        for w in &preview.warnings {
+            eprintln!("  warning: {w}");
+        }
+        eprint!("Approve '{prompt_label}'? [y/N]: ");
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        let ans = line.trim().to_ascii_lowercase();
+        if ans == "y" || ans == "yes" {
+            Ok(GitOperationApproval::for_plan(
+                plan,
+                ApprovalSource::InteractiveCli,
+                now_ms,
+            ))
+        } else {
+            Err(CliOutcome {
+                exit_code: AppExitCode::Cancelled,
+                stdout: String::new(),
+                stderr: "Operation cancelled before execution.\n".to_string(),
+            })
+        }
+    };
+
+    match action {
+        GitCommands::Status { path, format } => match inspect_repo_status(&path) {
+            Ok(report) => {
+                let stdout = match format.into() {
+                    OutputFormat::Json => serde_json::to_string_pretty(&report).unwrap_or_default(),
+                    OutputFormat::Text => {
+                        let mut out = format!(
+                            "Branch: {}\nHEAD: {}\nChanges: staged={} unstaged={} untracked={} unmerged={}\n",
+                            report.branch,
+                            report.head_oid.as_deref().unwrap_or("unborn"),
+                            report.staged_count,
+                            report.unstaged_count,
+                            report.untracked_count,
+                            report.unmerged_count
+                        );
+                        if let Some(up) = &report.upstream {
+                            out.push_str(&format!(
+                                "Upstream: {up} (ahead={} behind={})\n",
+                                report.ahead.unwrap_or(0),
+                                report.behind.unwrap_or(0)
+                            ));
+                        }
+                        if let Some(op) = report.unfinished_operation {
+                            out.push_str(&format!("Unfinished operation: {}\n", op.as_label()));
+                        }
+                        out
+                    }
+                };
+                CliOutcome {
+                    exit_code: AppExitCode::Success,
+                    stdout,
+                    stderr: String::new(),
+                }
+            }
+            Err(err) => git_err_outcome(err),
+        },
+        GitCommands::Branches { path, format } => match list_local_branches(&path) {
+            Ok(branches) => {
+                let stdout = match format.into() {
+                    OutputFormat::Json => {
+                        serde_json::to_string_pretty(&branches).unwrap_or_default()
+                    }
+                    OutputFormat::Text => branches
+                        .iter()
+                        .map(|b| {
+                            let mark = if b.is_current { "*" } else { " " };
+                            let up = b.upstream.as_deref().unwrap_or("-");
+                            format!(
+                                "{mark} {}  {}  upstream={up}",
+                                b.name,
+                                &b.head_oid[..b.head_oid.len().min(8)]
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                };
+                CliOutcome {
+                    exit_code: AppExitCode::Success,
+                    stdout,
+                    stderr: String::new(),
+                }
+            }
+            Err(err) => git_err_outcome(err),
+        },
+        GitCommands::Commit {
+            path,
+            message,
+            message_file,
+            dry_run,
+            yes,
+            format,
+        } => {
+            let msg = match read_message(message, message_file) {
+                Ok(m) => m,
+                Err(o) => return o,
+            };
+            let plan = match plan_commit(
+                &path,
+                CommitRequest {
+                    message: msg,
+                    validate_conventional: true,
+                },
+            ) {
+                Ok(p) => p,
+                Err(err) => return git_err_outcome(err),
+            };
+            if dry_run {
+                return preview_outcome(&build_preview(&plan), format.into());
+            }
+            let approval = match obtain_approval(&plan, yes, "git commit") {
+                Ok(a) => a,
+                Err(o) => return o,
+            };
+            match svc.execute_commit(&plan, &approval) {
+                Ok(res) => result_outcome(&res, format.into()),
+                Err(err) => git_err_outcome(err),
+            }
+        }
+        GitCommands::Push {
+            path,
+            remote,
+            branch,
+            dry_run,
+            yes,
+            format,
+        } => {
+            let plan = match plan_push(
+                &path,
+                PushRequest {
+                    remote,
+                    destination_branch: branch,
+                },
+            ) {
+                Ok(p) => p,
+                Err(err) => return git_err_outcome(err),
+            };
+            if dry_run {
+                return preview_outcome(&build_preview(&plan), format.into());
+            }
+            let approval = match obtain_approval(&plan, yes, "git push") {
+                Ok(a) => a,
+                Err(o) => return o,
+            };
+            match svc.execute_push(&plan, &approval) {
+                Ok(res) => result_outcome(&res, format.into()),
+                Err(err) => git_err_outcome(err),
+            }
+        }
+        GitCommands::CommitPush {
+            path,
+            message,
+            message_file,
+            remote,
+            branch,
+            dry_run,
+            yes,
+            format,
+        } => {
+            let msg = match read_message(message, message_file) {
+                Ok(m) => m,
+                Err(o) => return o,
+            };
+            let c_plan = match plan_commit(
+                &path,
+                CommitRequest {
+                    message: msg,
+                    validate_conventional: true,
+                },
+            ) {
+                Ok(p) => p,
+                Err(err) => return git_err_outcome(err),
+            };
+            if dry_run {
+                return preview_outcome(&build_preview(&c_plan), format.into());
+            }
+            // Step 1: separate commit approval.
+            let c_approval = match obtain_approval(&c_plan, yes, "git commit (step 1 of 2)") {
+                Ok(a) => a,
+                Err(o) => return o,
+            };
+            let c_res = match svc.execute_commit(&c_plan, &c_approval) {
+                Ok(r) => r,
+                Err(err) => return git_err_outcome(err),
+            };
+            // Step 2: inspect push target and obtain SEPARATE push approval.
+            let p_plan = match plan_push(
+                &path,
+                PushRequest {
+                    remote,
+                    destination_branch: branch,
+                },
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    return CliOutcome {
+                        exit_code: AppExitCode::GenerationFailed,
+                        stdout: match format.into() {
+                            OutputFormat::Json => {
+                                serde_json::to_string_pretty(&serde_json::json!({
+                                    "commit": c_res,
+                                    "push_error": err.to_string(),
+                                    "local_commit_preserved": true
+                                }))
+                                .unwrap_or_default()
+                            }
+                            OutputFormat::Text => format!(
+                                "Local commit succeeded ({}) and was preserved.\nPush planning failed: {err}\n",
+                                c_res.commit_oid.as_deref().unwrap_or("?")
+                            ),
+                        },
+                        stderr: format!("Error: push planning failed after local commit: {err}\n"),
+                    };
+                }
+            };
+            let p_approval = match obtain_approval(&p_plan, yes, "git push (step 2 of 2)") {
+                Ok(a) => a,
+                Err(mut o) => {
+                    o.stderr.push_str(&format!(
+                        "Note: local commit {} was created and preserved.\n",
+                        c_res.commit_oid.as_deref().unwrap_or("?")
+                    ));
+                    if OutputFormat::from(format) == OutputFormat::Json {
+                        o.stdout = serde_json::to_string_pretty(&serde_json::json!({
+                            "commit": c_res,
+                            "push_cancelled": true,
+                            "local_commit_preserved": true
+                        }))
+                        .unwrap_or_default();
+                    }
+                    return o;
+                }
+            };
+            match svc.execute_push(&p_plan, &p_approval) {
+                Ok(p_res) => CliOutcome {
+                    exit_code: AppExitCode::Success,
+                    stdout: match format.into() {
+                        OutputFormat::Json => serde_json::to_string_pretty(&serde_json::json!({
+                            "commit": c_res,
+                            "push": p_res
+                        }))
+                        .unwrap_or_default(),
+                        OutputFormat::Text => format!("{}\n{}\n", c_res.message, p_res.message),
+                    },
+                    stderr: String::new(),
+                },
+                Err(err) => CliOutcome {
+                    exit_code: AppExitCode::GenerationFailed,
+                    stdout: match format.into() {
+                        OutputFormat::Json => serde_json::to_string_pretty(&serde_json::json!({
+                            "commit": c_res,
+                            "push_error": err.to_string(),
+                            "local_commit_preserved": true
+                        }))
+                        .unwrap_or_default(),
+                        OutputFormat::Text => format!(
+                            "Local commit succeeded ({}) and was preserved.\nPush failed: {err}\n",
+                            c_res.commit_oid.as_deref().unwrap_or("?")
+                        ),
+                    },
+                    stderr: format!("Error: push failed after local commit: {err}\n"),
+                },
+            }
+        }
+        GitCommands::Merge {
+            source_branch,
+            path,
+            dry_run,
+            yes,
+            format,
+        } => {
+            let plan = match plan_merge(&path, MergeRequest { source_branch }) {
+                Ok(p) => p,
+                Err(err) => return git_err_outcome(err),
+            };
+            if dry_run {
+                return preview_outcome(&build_preview(&plan), format.into());
+            }
+            let approval = match obtain_approval(&plan, yes, "git merge") {
+                Ok(a) => a,
+                Err(o) => return o,
+            };
+            match svc.execute_merge(&plan, &approval) {
+                Ok(res) => result_outcome(&res, format.into()),
+                Err(err) => git_err_outcome(err),
+            }
+        }
+    }
+}
+
+fn preview_outcome(
+    preview: &commit::git_workflow::GitOperationPreview,
+    format: OutputFormat,
+) -> CliOutcome {
+    let stdout = match format {
+        OutputFormat::Json => serde_json::to_string_pretty(preview).unwrap_or_default(),
+        OutputFormat::Text => {
+            let mut out = format!("[dry-run] {}\n", preview.summary);
+            for d in &preview.details {
+                out.push_str(&format!("  {d}\n"));
+            }
+            for w in &preview.warnings {
+                out.push_str(&format!("  warning: {w}\n"));
+            }
+            out
+        }
+    };
+    CliOutcome {
+        exit_code: AppExitCode::Success,
+        stdout,
+        stderr: String::new(),
+    }
+}
+
+fn result_outcome(
+    res: &commit::git_workflow::GitOperationResult,
+    format: OutputFormat,
+) -> CliOutcome {
+    let stdout = match format {
+        OutputFormat::Json => serde_json::to_string_pretty(res).unwrap_or_default(),
+        OutputFormat::Text => {
+            let mut out = format!("{}\n", res.message);
+            for w in &res.warnings {
+                out.push_str(&format!("  warning: {w}\n"));
+            }
+            if let Some(h) = &res.recovery_hint {
+                out.push_str(&format!("  hint: {h}\n"));
+            }
+            out
+        }
+    };
+    CliOutcome {
+        exit_code: AppExitCode::Success,
+        stdout,
+        stderr: String::new(),
+    }
+}
+
+fn git_err_outcome(err: commit::git_workflow::GitOperationError) -> CliOutcome {
+    use commit::git_workflow::GitOperationError;
+    let code = match err {
+        GitOperationError::Cancelled => AppExitCode::Cancelled,
+        GitOperationError::SnapshotChanged(_)
+        | GitOperationError::StaleApproval
+        | GitOperationError::UnmergedIndex => AppExitCode::Invalidated,
+        GitOperationError::ApprovalRequired(_)
+        | GitOperationError::MissingCommitMessage
+        | GitOperationError::EmptyCommitMessage
+        | GitOperationError::InvalidBranch(_)
+        | GitOperationError::MissingRemote(_)
+        | GitOperationError::AmbiguousUpstream(_) => AppExitCode::UsageOrConfigError,
+        _ => AppExitCode::GenerationFailed,
+    };
+    CliOutcome {
+        exit_code: code,
+        stdout: String::new(),
+        stderr: format!("Error: {err}\n"),
     }
 }
 

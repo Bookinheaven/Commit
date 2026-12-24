@@ -15,7 +15,13 @@ pub enum UiAction {
     Back,
     StartGeneration,
     Regenerate,
+    SubmitFeedback,
+    CancelFeedback,
     CopySelected,
+    RequestGitCommit,
+    RequestGitCommitPush,
+    ConfirmGitOperationYes,
+    ConfirmGitOperationNo,
     OpenModelSelection,
     OpenRecovery,
     ResumeCheckpoint,
@@ -100,10 +106,41 @@ pub fn map_key_event(screen: TuiScreen, key: KeyEvent) -> UiAction {
             KeyCode::PageDown | KeyCode::Char('J') => UiAction::ScrollDetailDown,
             KeyCode::Enter => UiAction::Confirm,
             KeyCode::Char('c') => UiAction::CopySelected,
+            KeyCode::Char('C') => UiAction::RequestGitCommit,
+            KeyCode::Char('U') => UiAction::RequestGitCommitPush,
             KeyCode::Char('r') => UiAction::Regenerate,
             KeyCode::Char('m') => UiAction::OpenModelSelection,
             KeyCode::Char('?') => UiAction::ToggleHelp,
             KeyCode::Esc => UiAction::Back,
+            KeyCode::Char('q') => UiAction::Quit,
+            _ => UiAction::None,
+        },
+        TuiScreen::RegenerateFeedback => {
+            if (key
+                .modifiers
+                .contains(crossterm::event::KeyModifiers::CONTROL)
+                && key.code == KeyCode::Char('s'))
+                || (key.modifiers.contains(crossterm::event::KeyModifiers::ALT)
+                    && key.code == KeyCode::Enter)
+            {
+                UiAction::SubmitFeedback
+            } else if key.code == KeyCode::Esc {
+                UiAction::CancelFeedback
+            } else {
+                UiAction::None
+            }
+        }
+        TuiScreen::GitPreview | TuiScreen::GitPushConfirm => match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                UiAction::ConfirmGitOperationYes
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                UiAction::ConfirmGitOperationNo
+            }
+            _ => UiAction::None,
+        },
+        TuiScreen::GitResult => match key.code {
+            KeyCode::Enter | KeyCode::Esc => UiAction::Back,
             KeyCode::Char('q') => UiAction::Quit,
             _ => UiAction::None,
         },

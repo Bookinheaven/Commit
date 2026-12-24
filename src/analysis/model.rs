@@ -2,12 +2,23 @@
 
 use crate::git::{FileStatus, ObjectId, RepoPath, SnapshotFingerprint, StagedObjectType};
 
-/// Explicit provenance categories aligned with the Commit architecture.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+/// Explicit provenance categories distinguishing what evidence actually reached the model.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum EvidenceCategory {
+    /// Complete direct staged diff hunk or non-hunk direct staged metadata.
     DirectDiff,
+    /// Bounded partial slice of a direct staged diff hunk (retains omitted ranges).
+    PartialDiff,
+    /// Compact inventory/manifest summary entry only (no diff hunks supplied).
+    ManifestSummary,
+    /// Tree-sitter syntactic declarations or imports (not runtime behavior proof).
     SyntacticAst,
+    /// Heuristic cross-file relationship or group (NOT compiler-verified).
     HeuristicGrouping,
+    /// Model-generated hierarchical group summary backed by underlying evidence IDs.
+    HierarchicalSummary,
     ExternalSemantic,
 }
 

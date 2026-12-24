@@ -51,6 +51,18 @@ pub fn render_app(frame: &mut Frame<'_>, state: &TuiState, theme: &TuiTheme) {
             components::diagnostics::render_confirm_cancel(frame, layout[1], theme)
         }
         TuiScreen::Review => components::candidates::render(frame, layout[1], state, theme),
+        TuiScreen::RegenerateFeedback => {
+            components::feedback::render(frame, layout[1], state, theme)
+        }
+        TuiScreen::GitPreview => {
+            components::git_workflow::render_preview(frame, layout[1], state, theme)
+        }
+        TuiScreen::GitPushConfirm => {
+            components::git_workflow::render_push_confirm(frame, layout[1], state, theme)
+        }
+        TuiScreen::GitResult => {
+            components::git_workflow::render_result(frame, layout[1], state, theme)
+        }
         TuiScreen::Paused => components::diagnostics::render_paused(frame, layout[1], state, theme),
         TuiScreen::Error => components::diagnostics::render_error(frame, layout[1], state, theme),
         TuiScreen::Help => components::help::render(frame, layout[1], theme),

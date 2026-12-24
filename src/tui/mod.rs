@@ -10,7 +10,7 @@ pub mod terminal;
 pub mod theme;
 pub mod ui;
 
-pub use app::{load_repo_summary, run_tui};
+pub use app::{handle_feedback_key, load_repo_summary, run_tui};
 pub use clipboard::{ArboardClipboard, ClipboardBackend};
 pub use input::{UiAction, map_key_event};
 pub use state::{

@@ -4,11 +4,12 @@
 //! loads, or unloads models during environment discovery.
 
 use crate::environment::model::{
-    EnvironmentAssessment, InstalledModelSummary, ObservationStatus, OllamaEnvironment,
+    EnvironmentAssessment, InstalledModelSummary, ObservationStatus, Observed, OllamaEnvironment,
     RuntimeResourceSnapshot, sanitize_text,
 };
 use crate::environment::probe::{
-    SystemProbe, derive_capability_profile, discover_hardware, sample_runtime_resources,
+    SystemProbe, derive_capability_profile, discover_hardware, sample_cpu_temperature,
+    sample_runtime_resources,
 };
 use crate::provider::AiProvider;
 use std::time::Duration;
@@ -89,6 +90,11 @@ impl<S: SystemProbe> ResourceMonitor<S> {
             None => (Vec::new(), ObservationStatus::Unavailable),
         };
         sample_runtime_resources(&self.probe, self.cmd_timeout, active_models, active_status).await
+    }
+
+    /// Sample only the host CPU temperature sensor for lightweight active-stage thermal checks.
+    pub fn sample_cpu_temperature(&self) -> Observed<f64> {
+        sample_cpu_temperature(&self.probe)
     }
 
     /// Check whether `snapshot` is older than the configured freshness threshold.

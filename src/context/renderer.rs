@@ -59,9 +59,10 @@ pub fn render_context_package(
         "=== STAGED MANIFEST ({} files, +{}, -{}) ===",
         m.total_files, m.total_additions, m.total_deletions
     );
-    for entry in &m.entries {
-        write_manifest_entry(&mut out, entry);
-    }
+    write_manifest_entries_compact(&mut out, &m.entries);
+
+    // 2b. Compact multi-module overview when changes span multiple directories.
+    write_module_change_overview(&mut out, &m.entries);
 
     // 3. Selected direct diff evidence + file metadata
     let _ = writeln!(out);
@@ -88,7 +89,11 @@ pub fn render_context_package(
         );
         for file in &package.selected_files {
             for sym in &file.symbols {
-                write_symbol(&mut out, sym);
+                write_symbol(
+                    &mut out,
+                    sym,
+                    file.status == crate::git::FileStatus::Deleted,
+                );
             }
         }
     }
@@ -240,8 +245,11 @@ fn escape_control_chars(s: &str) -> String {
 fn format_category(cat: EvidenceCategory) -> &'static str {
     match cat {
         EvidenceCategory::DirectDiff => "DirectDiff",
+        EvidenceCategory::PartialDiff => "PartialDiff",
+        EvidenceCategory::ManifestSummary => "ManifestSummary",
         EvidenceCategory::SyntacticAst => "SyntacticAst",
         EvidenceCategory::HeuristicGrouping => "HeuristicGrouping",
+        EvidenceCategory::HierarchicalSummary => "HierarchicalSummary",
         EvidenceCategory::ExternalSemantic => "ExternalSemantic",
     }
 }
@@ -303,6 +311,180 @@ fn format_evidence_kind(ek: DiffEvidenceKind) -> &'static str {
         DiffEvidenceKind::SubmoduleGitlink => "submodule_gitlink",
         DiffEvidenceKind::SymlinkChange => "symlink",
         DiffEvidenceKind::EmptyFileChange => "empty_file",
+    }
+}
+
+/// Render manifest entries compactly when a repository change contains many
+/// deletion-only regular files, aggregating pure-deletion subtrees while
+/// keeping every non-deletion, binary, symlink, submodule, or detailed file
+/// individually listed with exact counts preserved.
+fn write_manifest_entries_compact(out: &mut String, entries: &[ManifestSummaryEntry]) {
+    use crate::git::FileStatus;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let deleted_regular_count = entries
+        .iter()
+        .filter(|e| {
+            e.status == FileStatus::Deleted && e.object_type == StagedObjectType::RegularFile
+        })
+        .count();
+
+    if deleted_regular_count < 6 {
+        for entry in entries {
+            write_manifest_entry(out, entry);
+        }
+        return;
+    }
+
+    // Group deletion-only regular files by immediate directory first.
+    let mut del_by_dir: BTreeMap<String, Vec<&ManifestSummaryEntry>> = BTreeMap::new();
+    let mut kept_individual: Vec<&ManifestSummaryEntry> = Vec::new();
+    for entry in entries {
+        if entry.status == FileStatus::Deleted && entry.object_type == StagedObjectType::RegularFile
+        {
+            let path_str = canonical_path_id(&entry.path);
+            let dir = path_str
+                .rsplit_once('/')
+                .map(|(d, _)| d.to_string())
+                .unwrap_or_default();
+            del_by_dir.entry(dir).or_default().push(entry);
+        } else {
+            kept_individual.push(entry);
+        }
+    }
+
+    // First emit all non-deletion / detailed entries individually so modifications are never buried.
+    for entry in kept_individual {
+        write_manifest_entry(out, entry);
+    }
+
+    // Promote deletion directories into top-level subtree summaries when many subdirs share a root.
+    let mut small_dirs: Vec<(String, Vec<&ManifestSummaryEntry>)> = Vec::new();
+    let mut by_top_root: BTreeMap<String, (BTreeSet<String>, Vec<&ManifestSummaryEntry>)> =
+        BTreeMap::new();
+    for (dir, list) in del_by_dir {
+        if dir.is_empty() || list.len() < 3 {
+            small_dirs.push((dir, list));
+        } else {
+            let root = dir.split('/').next().unwrap_or(&dir).to_string();
+            let entry = by_top_root.entry(root).or_default();
+            entry.0.insert(dir);
+            entry.1.extend(list);
+        }
+    }
+
+    // Emit small deletion groups individually (keeps exact file paths visible).
+    for (_dir, list) in small_dirs {
+        for entry in list {
+            write_manifest_entry(out, entry);
+        }
+    }
+
+    // Emit compact subtree summaries (clearly labeled ManifestSummary).
+    for (root, (subdirs, files)) in by_top_root {
+        let total_files = files.len();
+        let total_del_lines: u64 = files.iter().filter_map(|e| e.deletions).sum();
+        let bin_count = files
+            .iter()
+            .filter(|e| e.object_type == StagedObjectType::BinaryFile)
+            .count();
+        if subdirs.len() > 1 {
+            let _ = writeln!(
+                out,
+                "DELETE-ONLY [dir summary] {root}/ ({total_files} files REMOVED across {} subdirs, -{total_del_lines} lines, {bin_count} binary; NO files or functions added) [summary-only, ManifestSummary]",
+                subdirs.len()
+            );
+        } else {
+            let dir_name = subdirs.iter().next().cloned().unwrap_or(root);
+            let _ = writeln!(
+                out,
+                "DELETE-ONLY [dir summary] {dir_name}/ ({total_files} files REMOVED, -{total_del_lines} lines, {bin_count} binary; NO files or functions added) [summary-only, ManifestSummary]"
+            );
+        }
+    }
+}
+
+/// Emit a compact deterministic module-level overview when non-deleted changes
+/// span multiple directories (`>= 2` dirs and `>= 6` non-deleted files).
+fn write_module_change_overview(out: &mut String, entries: &[ManifestSummaryEntry]) {
+    use crate::git::FileStatus;
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct ModAgg {
+        files: usize,
+        added: usize,
+        modified: usize,
+        renamed: usize,
+        add_lines: u64,
+        del_lines: u64,
+        symbols: Vec<String>,
+    }
+
+    let mut by_dir: BTreeMap<String, ModAgg> = BTreeMap::new();
+    let mut non_deleted_count = 0usize;
+    for e in entries {
+        if e.status == FileStatus::Deleted {
+            continue;
+        }
+        non_deleted_count += 1;
+        let p = canonical_path_id(&e.path);
+        let dir = p
+            .rsplit_once('/')
+            .map(|(d, _)| d.to_string())
+            .unwrap_or_else(|| "(root)".to_string());
+        let agg = by_dir.entry(dir).or_default();
+        agg.files += 1;
+        match e.status {
+            FileStatus::Added => agg.added += 1,
+            FileStatus::Modified | FileStatus::TypeChanged => agg.modified += 1,
+            FileStatus::Renamed | FileStatus::Copied => agg.renamed += 1,
+            FileStatus::Deleted | FileStatus::Unmerged => {}
+        }
+        agg.add_lines += e.additions.unwrap_or(0);
+        agg.del_lines += e.deletions.unwrap_or(0);
+        for s in &e.top_changed_symbols {
+            if agg.symbols.len() < 4 && !agg.symbols.contains(s) {
+                agg.symbols.push(s.clone());
+            }
+        }
+    }
+
+    if by_dir.len() < 2 || non_deleted_count < 6 {
+        return;
+    }
+
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "=== MODULE CHANGE OVERVIEW ({} modules, {} non-deleted files; deterministic manifest grouping, NOT compiler-verified) ===",
+        by_dir.len(),
+        non_deleted_count
+    );
+    for (dir, agg) in by_dir {
+        let mut counts = Vec::new();
+        if agg.added > 0 {
+            counts.push(format!("A={}", agg.added));
+        }
+        if agg.modified > 0 {
+            counts.push(format!("M={}", agg.modified));
+        }
+        if agg.renamed > 0 {
+            counts.push(format!("R/C={}", agg.renamed));
+        }
+        let sym_note = if agg.symbols.is_empty() {
+            String::new()
+        } else {
+            format!(" | syms: {}", agg.symbols.join(", "))
+        };
+        let _ = writeln!(
+            out,
+            "  - {dir}: {} file(s) ({}), +{}/-{} lines{sym_note}",
+            agg.files,
+            counts.join(","),
+            agg.add_lines,
+            agg.del_lines
+        );
     }
 }
 
@@ -448,18 +630,22 @@ fn format_omitted_slice(slice: &OmittedLineSlice) -> String {
     parts.join(", ")
 }
 
-fn write_symbol(out: &mut String, sym: &SelectedSymbol) {
+fn write_symbol(out: &mut String, sym: &SelectedSymbol, file_deleted: bool) {
     let parent = sym
         .parent
         .as_deref()
         .map(|p| format!("{p}::"))
         .unwrap_or_default();
+    let side_label = if file_deleted && sym.side == SourceSide::Old {
+        "REMOVED"
+    } else {
+        format_side(sym.side)
+    };
     let _ = writeln!(
         out,
-        "  [{}] {} ({}, {} {}{}, lines {}-{}, blob {}, hunks {:?}): {}",
+        "  [{}] {} ({side_label}, {} {}{}, lines {}-{}, blob {}, hunks {:?}): {}",
         format_category(sym.evidence_category),
         format_repo_path(&sym.file_path),
-        format_side(sym.side),
         format_symbol_kind(sym.kind),
         parent,
         sym.name,

@@ -16,5 +16,5 @@ pub use probe::{
     CommandOutput, LocalSystemProbe, ParsedCpuInfo, ParsedMemInfo, ProbeError, SystemProbe,
     derive_capability_profile, discover_hardware, parse_cpu_temp_millicelsius,
     parse_nvidia_smi_hardware, parse_nvidia_smi_runtime, parse_proc_cpuinfo, parse_proc_meminfo,
-    sample_runtime_resources,
+    sample_cpu_temperature, sample_runtime_resources,
 };

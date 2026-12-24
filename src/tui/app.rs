@@ -181,7 +181,11 @@ pub async fn run_tui(repo_path: &Path, effective_cfg: &EffectiveConfig) -> io::R
             term_ev = events.next() => {
                 match term_ev {
                     Some(Ok(CrosstermEvent::Key(key))) if key.kind == KeyEventKind::Press => {
-                        let action = map_key_event(state.screen, key);
+                        let action = if state.screen == TuiScreen::RegenerateFeedback {
+                            handle_feedback_key(&mut state, key)
+                        } else {
+                            map_key_event(state.screen, key)
+                        };
                         handle_ui_action(
                             action,
                             &mut state,
@@ -453,10 +457,30 @@ fn handle_ui_action<C: ClipboardBackend>(
                 state.screen = state.previous_screen;
                 state.dirty = true;
             }
-            TuiScreen::Review | TuiScreen::Error | TuiScreen::Paused => {
+            TuiScreen::GitResult => {
+                state.git_pending_plan = None;
+                state.git_preview = None;
+                state.git_push_after_commit = false;
+                state.screen = if state.candidates.is_empty() {
+                    TuiScreen::Overview
+                } else {
+                    TuiScreen::Review
+                };
+                state.dirty = true;
+            }
+            TuiScreen::Review | TuiScreen::Paused => {
                 state.screen = TuiScreen::Overview;
                 state.dirty = true;
             }
+            TuiScreen::Error => {
+                state.screen = if state.candidates.is_empty() {
+                    TuiScreen::Overview
+                } else {
+                    TuiScreen::Review
+                };
+                state.dirty = true;
+            }
+            TuiScreen::RegenerateFeedback => state.cancel_feedback_input(),
             _ => {}
         },
         UiAction::CopySelected => {
@@ -474,8 +498,178 @@ fn handle_ui_action<C: ClipboardBackend>(
                 }
             }
         }
-        UiAction::StartGeneration | UiAction::Regenerate => {
+        UiAction::RequestGitCommit | UiAction::RequestGitCommitPush => {
             if state.active_generation {
+                return;
+            }
+            let push_after = matches!(action, UiAction::RequestGitCommitPush);
+            let Some(msg) = state.format_selected_message() else {
+                state.set_banner(BannerKind::Warning, "No candidate selected to commit.");
+                return;
+            };
+            match crate::git_workflow::plan_commit(
+                repo_path,
+                crate::git_workflow::CommitRequest {
+                    message: msg,
+                    validate_conventional: true,
+                },
+            ) {
+                Ok(plan) => {
+                    let preview = crate::git_workflow::build_preview(&plan);
+                    state.git_pending_plan = Some(plan);
+                    state.git_preview = Some(preview);
+                    state.git_last_result = None;
+                    state.git_push_after_commit = push_after;
+                    state.screen = TuiScreen::GitPreview;
+                    state.current_phase = if push_after {
+                        "Confirm commit (1/2)".to_string()
+                    } else {
+                        "Confirm commit".to_string()
+                    };
+                    state.dirty = true;
+                }
+                Err(err) => {
+                    state.set_banner(BannerKind::Error, format!("Commit preview failed: {err}"));
+                }
+            }
+        }
+        UiAction::ConfirmGitOperationNo => {
+            let was_push_step = state.screen == TuiScreen::GitPushConfirm;
+            state.git_pending_plan = None;
+            state.git_preview = None;
+            state.git_push_after_commit = false;
+            if was_push_step {
+                state.screen = TuiScreen::GitResult;
+                state.set_banner(
+                    BannerKind::Info,
+                    "Push cancelled. Local commit was created and preserved.",
+                );
+            } else {
+                state.screen = if state.candidates.is_empty() {
+                    TuiScreen::Overview
+                } else {
+                    TuiScreen::Review
+                };
+                state.set_banner(
+                    BannerKind::Info,
+                    "Git operation cancelled before execution.",
+                );
+            }
+            state.dirty = true;
+        }
+        UiAction::ConfirmGitOperationYes => {
+            let Some(plan) = state.git_pending_plan.take() else {
+                state.screen = TuiScreen::Review;
+                state.dirty = true;
+                return;
+            };
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let approval = crate::git_workflow::GitOperationApproval::for_plan(
+                &plan,
+                crate::git_workflow::ApprovalSource::TuiConfirmation,
+                now_ms,
+            );
+            let svc = crate::git_workflow::GitWorkflowService;
+
+            match plan.kind {
+                crate::git_workflow::GitOperationKind::Commit => {
+                    match svc.execute_commit(&plan, &approval) {
+                        Ok(res) => {
+                            state.repo = load_repo_summary(&SubprocessGitBackend, repo_path);
+                            state.git_last_result = Some(res);
+                            if state.git_push_after_commit {
+                                // Step 2 requires its OWN separate preview & confirmation!
+                                match crate::git_workflow::plan_push(
+                                    repo_path,
+                                    crate::git_workflow::PushRequest::default(),
+                                ) {
+                                    Ok(push_plan) => {
+                                        let push_prev =
+                                            crate::git_workflow::build_preview(&push_plan);
+                                        state.git_pending_plan = Some(push_plan);
+                                        state.git_preview = Some(push_prev);
+                                        state.screen = TuiScreen::GitPushConfirm;
+                                        state.current_phase = "Confirm push (2/2)".to_string();
+                                    }
+                                    Err(err) => {
+                                        state.git_push_after_commit = false;
+                                        state.git_preview = None;
+                                        state.screen = TuiScreen::GitResult;
+                                        state.set_banner(
+                                            BannerKind::Warning,
+                                            format!(
+                                                "Commit succeeded & preserved, but push planning failed: {err}"
+                                            ),
+                                        );
+                                    }
+                                }
+                            } else {
+                                state.git_preview = None;
+                                state.screen = TuiScreen::GitResult;
+                                state.current_phase = "Commit complete".to_string();
+                            }
+                            state.dirty = true;
+                        }
+                        Err(err) => {
+                            state.git_push_after_commit = false;
+                            state.git_preview = None;
+                            state.git_last_result = None;
+                            state.error_detail = Some(err.to_string());
+                            state.screen = TuiScreen::GitResult;
+                            state.set_banner(BannerKind::Error, format!("Commit failed: {err}"));
+                        }
+                    }
+                }
+                crate::git_workflow::GitOperationKind::Push => {
+                    state.git_push_after_commit = false;
+                    state.git_preview = None;
+                    match svc.execute_push(&plan, &approval) {
+                        Ok(res) => {
+                            state.git_last_result = Some(res);
+                            state.screen = TuiScreen::GitResult;
+                            state.current_phase = "Push complete".to_string();
+                            state.set_banner(BannerKind::Success, "Push completed.");
+                        }
+                        Err(err) => {
+                            state.set_banner(
+                                BannerKind::Error,
+                                format!("Push failed (local commit preserved): {err}"),
+                            );
+                            if let Some(last) = state.git_last_result.as_mut() {
+                                last.warnings.push(format!("push failed: {err}"));
+                                last.recovery_hint = Some(
+                                    "local commit was preserved; inspect remote divergence before retrying push"
+                                        .to_string(),
+                                );
+                            } else {
+                                state.error_detail = Some(err.to_string());
+                            }
+                            state.screen = TuiScreen::GitResult;
+                        }
+                    }
+                    state.dirty = true;
+                }
+                _ => {
+                    state.git_preview = None;
+                    state.screen = TuiScreen::Review;
+                    state.dirty = true;
+                }
+            }
+        }
+        UiAction::CancelFeedback => state.cancel_feedback_input(),
+        UiAction::StartGeneration | UiAction::Regenerate | UiAction::SubmitFeedback => {
+            if state.active_generation {
+                return;
+            }
+            // From Review, pressing `r` opens optional multiline feedback entry first.
+            if matches!(action, UiAction::Regenerate)
+                && state.screen == TuiScreen::Review
+                && !state.candidates.is_empty()
+            {
+                state.open_feedback_input();
                 return;
             }
             if !state.can_start_generation() {
@@ -496,9 +690,21 @@ fn handle_ui_action<C: ClipboardBackend>(
                 return;
             }
 
+            let revision_ctx = if matches!(action, UiAction::SubmitFeedback) {
+                state.take_revision_context()
+            } else {
+                state.pending_revision = false;
+                None
+            };
+
             let mut cfg = effective_cfg.clone();
             if let Some(sel) = &state.selected_model {
                 cfg.preferred_model = Some(sel.clone());
+            }
+            cfg.generation_options.revision = revision_ctx;
+            if cfg.generation_options.revision.is_some() {
+                // Keep feedback-guided regeneration focused on producing a single revision candidate.
+                cfg.generation_options.candidate_count = 1;
             }
             let repo_buf: PathBuf = repo_path.to_path_buf();
             let staged_file_count = state.repo.staged_files;
@@ -640,6 +846,58 @@ fn handle_ui_action<C: ClipboardBackend>(
                 state.should_quit = true;
             }
         }
+    }
+}
+
+pub fn handle_feedback_key(state: &mut TuiState, key: crossterm::event::KeyEvent) -> UiAction {
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        return UiAction::CancelFeedback;
+    }
+    if (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s'))
+        || (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Enter)
+    {
+        return UiAction::SubmitFeedback;
+    }
+    match key.code {
+        KeyCode::Esc => UiAction::CancelFeedback,
+        KeyCode::Enter => {
+            state.feedback_insert_newline();
+            UiAction::None
+        }
+        KeyCode::Backspace => {
+            state.feedback_backspace();
+            UiAction::None
+        }
+        KeyCode::Delete => {
+            state.feedback_delete();
+            UiAction::None
+        }
+        KeyCode::Left => {
+            state.feedback_move_left();
+            UiAction::None
+        }
+        KeyCode::Right => {
+            state.feedback_move_right();
+            UiAction::None
+        }
+        KeyCode::Home => {
+            state.feedback_move_home();
+            UiAction::None
+        }
+        KeyCode::End => {
+            state.feedback_move_end();
+            UiAction::None
+        }
+        KeyCode::Char(ch)
+            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT) =>
+        {
+            state.feedback_insert_char(ch);
+            UiAction::None
+        }
+        _ => UiAction::None,
     }
 }
 
