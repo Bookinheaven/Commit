@@ -503,13 +503,17 @@ impl CheckpointStore {
 /// Compute a privacy-preserving BLAKE3 identity fingerprint for `repo_root`.
 pub fn compute_repo_identity_fingerprint(repo_root: &Path) -> String {
     #[cfg(unix)]
-    let bytes = {
+    {
         use std::os::unix::ffi::OsStrExt;
-        repo_root.as_os_str().as_bytes()
-    };
+        blake3::hash(repo_root.as_os_str().as_bytes())
+            .to_hex()
+            .to_string()
+    }
     #[cfg(not(unix))]
-    let bytes = repo_root.to_string_lossy().into_owned().into_bytes();
-    blake3::hash(bytes).to_hex().to_string()
+    {
+        let owned = repo_root.to_string_lossy().into_owned();
+        blake3::hash(owned.as_bytes()).to_hex().to_string()
+    }
 }
 
 /// Validate `operation_id` strictly to prevent directory traversal.
