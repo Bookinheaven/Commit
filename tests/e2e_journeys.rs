@@ -362,7 +362,7 @@ async fn journey_6_checkpoint_recovery_resumes_cleanly_and_invalidates_stale_sna
     let store = CheckpointStore::new(cp_dir.path());
     let backend = SubprocessGitBackend;
     let snap = backend.capture_snapshot(repo.path()).unwrap();
-    let repo_fp = compute_repo_identity_fingerprint(repo.path());
+    let repo_fp = compute_repo_identity_fingerprint(&snap.repo_root);
     let now_ms = system_time_to_epoch_ms(fixed_time());
 
     let record = CheckpointRecord {
