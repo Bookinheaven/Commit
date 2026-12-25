@@ -1,512 +1,396 @@
-# Commit (`commit-ai`)
+# Commit
 
-**AI-powered Conventional Commit message generator powered by Ollama models.**
+**Local-first, evidence-grounded AI Git commit assistant and human-approved Git workflow tool written in Rust.**
 
-Commit inspects your staged Git changes, understands your project structure and context, and generates high-quality, standardized [Conventional Commits](https://www.conventionalcommits.org/) messages directly on your machine.
+Commit reads only your **staged** Git index, enriches diffs with Tree-sitter structural analysis, generates commit-message candidates via a local [Ollama](https://ollama.com) instance, validates structure and evidence references deterministically, and executes Git operations (`commit`, `push`, `commit-push`, clean `merge`) **only after explicit human approval** bound to the exact repository state.
+
+> **No silent mutations. No cloud fallback. No automatic model downloads.**  
+> Every generated message is marked for human review, and every Git state change requires explicit confirmation.
+
+## Why Commit?
+
+Most AI commit helpers either paste raw diffs into cloud APIs, silently miss staged-vs-unstaged boundaries, let small models invent scopes/details, or run Git commands without asking. **Commit** keeps your code local, reads only the staged Git index, resolves scopes deterministically, validates outputs against grounded evidence, and requires explicit human approval for every Git mutation.
 
 ---
 
-## Features
+## Highlights
 
-- **Strict Conventional Commits**: Automatically detects commit types (`feat`, `fix`, `docs`, `refactor`, `test`, `perf`, `chore`), identifies concise scopes, highlights breaking changes, and structures descriptive subjects and bullet points.
-- **Local AI Inference**: Integrates with [Ollama](https://ollama.com/) (e.g., `qwen2.5-coder:7b`, `qwen2.5-coder:3b`, `deepseek-coder:6.7b`) with automatic context length detection and keep-alive optimization.
-- **Two Distinct Appearance Modes**:
-  - **Minimal (Default)**: Fast, clean, ordinary terminal stream output. Ideal for daily command-line workflows, terminal multiplexers, and scriptable environments.
-  - **Rich**: An expressive, optional full-screen terminal interface with animated generation progress, styled metadata panels, and keyboard-driven shortcuts.
-- **Flexible Workflow Modes**:
-  - **Guided (Default)**: Interactive menu, live generation with elapsed timer, message review, editing, and single-key actions.
-  - **Quick (`--quick` / `-q`)**: Streamlined flow that directly generates and prompts for quick confirmation.
-- **Interactive Review & Editing**:
-  - One-key commit (<kbd>Enter</kbd>), edit (<kbd>e</kbd>), regenerate (<kbd>r</kbd>), or cancel (<kbd>q</kbd> / <kbd>Esc</kbd>).
-  - Structured field-by-field editing or external editor launching (`$EDITOR`, `nvim`, `code --wait`, `nano`, `vim`).
-  - **Cumulative Feedback**: Feedback accumulates across regeneration rounds so that multiple refinement instructions are unified without discarding previously analyzed changes.
-  - **Resilient Parsing**: Automatic recovery and repair for truncated model responses, JSON escape sanitization, and automatic deduplication of type and scope prefixes.
-- **Git Safety Guarantees**:
-  - Computes a SHA-256 snapshot fingerprint of staged changes and HEAD to detect any changes made while reviewing.
-  - Analyzes only staged changes (`git diff --cached`).
-  - Preserves standard Git hooks (`pre-commit`, `commit-msg`) and GPG/SSH signing.
-  - Never stages, pushes, or executes destructive Git commands.
-- **Large-Diff & Status-Aware Handling**:
-  - **Status-Aware Diff Analysis**: Separates added/modified files from deleted files. Deleted files contribute metadata and a compact deletion manifest instead of sending vanished source code into the LLM context, dramatically cutting chunk counts.
-  - **Complete-Prompt Context Budgeting**: Pre-flight checks calculate full request token requirements (system prompt, user instructions, diff content, commit rules, and output reservations) against the resolved model context window.
-  - **Hierarchical Chunking & Reduction**: Multi-file diffs that exceed the model context are automatically split along file and hunk boundaries, analyzed in parallel or sequential passes, and consolidated through hierarchical reduction passes.
-- **Deep Generation Diagnostics**:
-  - `--debug-generation` outputs comprehensive token accounting, context utilization, chunk planning, and per-request latency/throughput metrics.
-- **Pipeline & Non-Interactive Ready**:
-  - `--stdout` pipes generated commit messages directly to stdout for shell scripts.
-  - `--dry-run` previews messages without writing to Git.
-  - `--yes` (`-y`) skips Commit confirmation prompts while preserving Git hooks.
+- **Staged changes only** — reads the Git index and staged object IDs; unstaged edits and untracked files are never analyzed as staged evidence.
+- **Hybrid diff & AST pipeline** — streaming unified-diff parsing (spools large raw diffs to temporary storage) paired with selective **Tree-sitter** extraction for **Rust**, **JavaScript**, **TypeScript/TSX**, and **Python**.
+- **Coverage-preserving context & hierarchical mode** — supports single-pass generation (`--strategy single`) and sequential hierarchical analysis (`--strategy hierarchical`) for large multi-module or deletion-heavy changes, with explicit omission tracking.
+- **Schema-constrained structured output** — convention-aware JSON Schema validation (including Conventional Commit `scope` constraints), typed truncation detection with a single bounded compact retry, and capability-aware `think: false` handling for thinking-capable Ollama models.
+- **Interactive terminal UI (`commit tui`)** — keyboard-first Ratatui interface with responsive two-column overview, color-coded diff stats, live spinner and formatted stream preview, candidate comparison, multiline feedback-guided regeneration, clipboard copy, checkpoint recovery, and commit/push confirmation screens.
+- **Thermal-aware execution & checkpoints** — monitors the host CPU package sensor (preferring `x86_pkg_temp` / `coretemp` / `k10temp` / `cpu-thermal` over generic ACPI zones) during active inference. If CPU temperature reaches the configured stop threshold (`95.0°C` default), Commit pauses, cancels the active stream to cool down to the hysteresis threshold (`85.0°C` default), verifies the staged snapshot is unchanged, and restarts the stage automatically — retaining atomic BLAKE3-verified JSON checkpoints if cooldown times out or cycles are exhausted.
+- **Human-approved Git workflows (`commit git`)** — explicit `status`, `branches`, `commit`, `push`, `commit-push` (two separate approvals), and clean `merge` (guarded by non-mutating `git merge-tree --write-tree` preflight).
+- **Scriptable text & JSON output** — clean machine-readable JSON on `stdout`, diagnostics on `stderr`, plus `--dry-run-plan` and `--dry-run` inspection modes.
+
+---
+
+## How It Works
+
+```mermaid
+flowchart LR
+    A["Staged Git Index"] --> B["Snapshot Engine"]
+    B --> C["Diff Parser + Tree-sitter"]
+    C --> D["Context Compiler"]
+    D --> E["Policy & Model Router"]
+    E --> F["Local Ollama Stream"]
+    F --> G["Strict JSON Parser & Validator"]
+    G --> H["Review (TUI / CLI)"]
+    H -->|"Explicit Approval Only"| I["git commit / push / merge"]
+```
+
+1. **Snapshot & analysis** operate strictly on staged Git blobs (never working-tree files for staged content).
+2. **Preliminary policy → context compilation → model capability check → final policy** runs acyclically before inference.
+3. **Validation** separates hard errors (`Invalid`) from advisory warnings (`ValidWithWarnings`). Even `Valid` candidates require human review before committing.
 
 ---
 
 ## Requirements
 
-- **Git**: 2.25 or later.
-- **Python**: 3.10 or later.
-- **Ollama**: Installed and running (locally or on an accessible network endpoint).
-
----
-
-## Privacy & Network Behavior
-
-Commit is designed with clear network boundaries:
-
-- **Local Ollama Inference (Default)**: By default, Commit connects to `http://localhost:11434`. All model inference, prompt data, and staged code diffs remain strictly on your local machine over the loopback interface.
-- **Remote Ollama Inference (Optional)**: If you explicitly configure a remote endpoint (e.g., setting `ollama_url = "https://ollama.internal.net:11434"` or `OLLAMA_URL`), staged diffs and prompt data will be transmitted over HTTP/HTTPS to that remote server.
-- **Zero Telemetry or Analytics**: Commit contains no analytics, tracking, telemetry, crash reporting, or phone-home update checks. It never contacts external servers on its own.
-- **Package Installation**: Installing or upgrading Commit and its dependencies downloads packages from the Python Package Index (PyPI) or your configured package index via standard package managers (`pip`, `pipx`, `uv`).
-
----
-
-## Ollama Setup
-
-Commit connects to Ollama at `http://localhost:11434` by default.
-
-### 1. Install Ollama
-
-If you do not have Ollama installed, install it for your platform:
-
-- **Linux & macOS**:
-  ```bash
-  curl -fsSL https://ollama.com/install.sh | sh
-  ```
-- **Windows / macOS App**:
-  Download installer from [ollama.com/download](https://ollama.com/download).
-
-### 2. Pull a Recommended Model
-
-We recommend `qwen2.5-coder:7b` for balanced speed and Conventional Commit accuracy:
+- **Git**
+- **Stable Rust toolchain + Cargo** (Edition `2024`)
+- **Ollama** running locally (required for `generate` / `tui` generation; `snapshot`, `models`, `config`, `doctor`, and `git status|branches` work without inference)
+- **At least one local model** installed in Ollama
 
 ```bash
-# Recommended (balanced accuracy and speed)
-ollama pull qwen2.5-coder:7b
-
-# Lightweight alternative (low memory footprint)
-ollama pull qwen2.5-coder:3b
-
-# DeepSeek Coder alternative
-ollama pull deepseek-coder:6.7b
+rustc --version
+cargo --version
+git --version
+ollama --version
+ollama list
 ```
 
-### 3. Verify Ollama is Running
+Commit never downloads, loads, or unloads models automatically. Pull a model manually if you do not already have one:
 
 ```bash
-curl http://localhost:11434/
-# Should return: "Ollama is running"
+ollama pull qwen2.5-coder:3b
 ```
 
 ---
 
 ## Installation
 
-Commit features a self-contained installation process using Python's standard library `venv` and `ensurepip`.
+### Release installers (recommended once `v0.2.0` is published)
 
-**It does NOT require pipx, uv, Conda, Poetry, or global pip.**
+Both scripts download the matching GitHub Release archive, verify its `.sha256` checksum, and install without administrator privileges.
 
-Commit is installed into an isolated virtual environment under your user application data directory so it never modifies your system Python or conflicts with other projects.
-
-### Prerequisites
-
-1. **Python 3.10 or newer** with standard `venv` support:
-   - On Debian/Ubuntu: ensure `python3-venv` is installed (`sudo apt install python3-venv`).
-   - On Windows: ensure Python is installed from [python.org](https://www.python.org/downloads/windows/) with standard library features enabled.
-2. **Git 2.25+**.
-3. **Internet access** (for pip downloading runtime dependencies into the isolated environment).
-4. **[Ollama](https://ollama.com/)** running locally (see [Ollama Setup](#ollama-setup) above). *Note: The installer manages the Commit CLI tool itself; Ollama is an independent runtime prerequisite.*
-
----
-
-### Windows Installation
-
-1. Download and extract the Commit source archive (or clone via git):
-   ```cmd
-   git clone https://github.com/Bookinheaven/Commit.git
-   cd Commit
-   ```
-2. Double-click `install.bat` (or run it from Command Prompt / PowerShell):
-   ```cmd
-   install.bat
-   ```
-   *(Or in PowerShell: `.\install.ps1`).*
-3. If the installer asks for consent to add Commit's launcher directory to your User PATH, enter `Y`.
-4. Open a new terminal window.
-5. Run:
-   ```cmd
-   commit
-   ```
-
----
-
-### Linux & macOS Installation
-
-1. Download and extract the Commit source archive (or clone via git):
-   ```bash
-   git clone https://github.com/Bookinheaven/Commit.git
-   cd Commit
-   ```
-2. Run the installer script:
-   ```bash
-   chmod +x install.sh
-   ./install.sh
-   ```
-3. If prompted to add `~/.local/bin` to your shell configuration (`~/.bashrc` or `~/.zshrc`), enter `y`.
-4. Open a new terminal window (or run `source ~/.bashrc` / `source ~/.zshrc`).
-5. Run:
-   ```bash
-   commit
-   ```
-
-*(Non-interactive flags: `./install.sh --yes-path` automatically consents to PATH configuration; `./install.sh --no-path` skips PATH modification).*
-
----
-
-### How It Works
-
-1. **Isolated Environment**: The installer creates a dedicated Python virtual environment:
-   - **Linux**: `~/.local/share/commit-ai/venv`
-   - **macOS**: `~/Library/Application Support/commit-ai/venv`
-   - **Windows**: `%LOCALAPPDATA%\commit-ai\venv`
-2. **Standard Pip Bootstrap**: Uses `ensurepip` to bootstrap pip inside the isolated virtual environment if missing, then installs Commit and its dependencies.
-3. **User Command Launcher**: Creates a small wrapper script:
-   - **Linux & macOS**: `~/.local/bin/commit` (a bash wrapper calling `<venv>/bin/commit`)
-   - **Windows**: `%LOCALAPPDATA%\commit-ai\bin\commit.cmd` (calling `<venv>\Scripts\commit.exe`)
-4. **Consent-Based PATH**: The installer checks if the launcher directory is on your PATH. It modifies shell configuration files or Windows User PATH **only with your explicit consent**.
-
----
-
-### Upgrading
-
-You can update Commit in place at any time using the built-in update command:
+**Linux (`x86_64-unknown-linux-gnu`):**
 
 ```bash
-# Check if an update is available without installing
-commit update --check
-
-# Perform in-place upgrade
-commit update
-
-# Force reinstallation even if already up to date
-commit update --force
+curl -fsSL https://raw.githubusercontent.com/Bookinheaven/Commit/main/install.sh | bash
 ```
 
-Alternatively, if you are updating from a cloned source repository:
-- **Linux & macOS**: `./update.sh` (or `./install.sh`)
-- **Windows**: `update.bat` or `.\update.ps1` (or `install.bat` / `.\install.ps1`)
+Pin a specific release or install from a downloaded archive:
 
-The updater detects whether your local source or remote Git repository has new commits, checks if your working tree has uncommitted edits, and tracks the installed commit SHA. If everything is up to date, it exits cleanly without unnecessary reinstalls.
+```bash
+./install.sh --version v0.2.0
+./install.sh --archive commit-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
+```
 
----
+**Windows (`x86_64-pc-windows-msvc`, PowerShell):**
 
-### Uninstallation
+```powershell
+irm https://raw.githubusercontent.com/Bookinheaven/Commit/main/install.ps1 | iex
+```
 
-To remove Commit:
+Or run locally with options:
 
-- **Linux & macOS**:
-  ```bash
-  ./uninstall.sh
-  # or: ./install.sh --uninstall
-  ```
-- **Windows**:
-  ```cmd
-  uninstall.bat
-  :: or in PowerShell: .\install.ps1 -Uninstall
-  ```
+```powershell
+.\install.ps1 -Version v0.2.0
+.\install.ps1 -Archive .\commit-v0.2.0-x86_64-pc-windows-msvc.zip
+```
 
-This removes **only** Commit's isolated virtual environment and launcher. It does not touch your system Python, other packages, or user repository data.
+### Prebuilt release archives (`v0.2.0`)
 
-*(Optional: To also delete saved settings and commit history, remove `~/.config/commit` and `~/.local/state/commit` on Linux/macOS, or `%APPDATA%\commit` and `%LOCALAPPDATA%\commit` on Windows).*
+Download the archive for your platform plus its `.sha256` checksum from [GitHub Releases](https://github.com/Bookinheaven/Commit/releases).
 
----
+**Linux (`x86_64-unknown-linux-gnu`):**
 
-### Troubleshooting PATH Issues
+```bash
+tar -xzf commit-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
+mkdir -p ~/.local/bin
+install -m 0755 commit-v0.2.0-x86_64-unknown-linux-gnu/commit ~/.local/bin/commit
+export PATH="$HOME/.local/bin:$PATH"
+commit --version
+```
 
-If running `commit` gives a `command not found` or `'commit' is not recognized` error:
+**Windows (`x86_64-pc-windows-msvc`, PowerShell):**
 
-- **Linux / macOS**:
-  - The launcher is located in `~/.local/bin/commit`.
-  - Add `export PATH="$HOME/.local/bin:$PATH"` to your `~/.bashrc` or `~/.zshrc`, then restart your terminal.
-- **Windows**:
-  - The launcher is located in `%LOCALAPPDATA%\commit-ai\bin\commit.cmd`.
-  - Add `%LOCALAPPDATA%\commit-ai\bin` to your User Environment Variables under `Path`, then restart Command Prompt or PowerShell.
+```powershell
+Expand-Archive -Path .\commit-v0.2.0-x86_64-pc-windows-msvc.zip -DestinationPath .\commit-v0.2.0
+New-Item -ItemType Directory -Force -Path "$env:LOCALAPPDATA\Programs\Commit" | Out-Null
+Copy-Item .\commit-v0.2.0\commit.exe "$env:LOCALAPPDATA\Programs\Commit\commit.exe" -Force
+# Add "$env:LOCALAPPDATA\Programs\Commit" to your User PATH, then restart PowerShell:
+commit.exe --version
+```
 
----
+### From source
 
-### Verifying Installation
+```bash
+cargo install --path . --locked
+```
 
-Verify that Commit is installed and accessible:
+Cargo installs the binary to `~/.cargo/bin/commit` (or `%USERPROFILE%\.cargo\bin\commit.exe` on Windows). Ensure that directory is on your `PATH`.
+
+To build without installing globally:
+
+```bash
+cargo build --release
+# Binary: target/release/commit (or target/release/commit.exe on Windows)
+```
+
+To update an existing Cargo-managed installation from this checkout:
+
+```bash
+cargo install --path . --locked --force
+```
+
+### Verify installation
 
 ```bash
 commit --version
 commit doctor
+commit config init
 ```
+
+<details>
+<summary><strong>Upgrading from the legacy Python version (`v0.1.0`)</strong></summary>
+
+The Rust executable is also named `commit`. Remove or disable any legacy Python launcher first so `PATH` resolves to `~/.cargo/bin/commit`.
+
+1. **Locate existing `commit` executables:**
+   ```bash
+   type -a commit
+   ls -l "$(command -v commit)"
+   readlink -f "$(command -v commit)"
+   ```
+   Remove the old installation via its package manager, or delete its launcher only after verifying it belongs to the legacy Python tool. (Earlier dev setups used `~/.local/bin/commit` and a dedicated venv at `~/.local/share/commit-ai/venv` — verify before removing.)
+
+2. **Back up incompatible legacy config** (`~/.config/commit/config.toml` uses a different schema; Commit refuses to overwrite or misinterpret it):
+   ```bash
+   if [ -f "$HOME/.config/commit/config.toml" ]; then
+     mv "$HOME/.config/commit/config.toml" \
+       "$HOME/.config/commit/config.toml.python-backup.$(date +%Y%m%d-%H%M%S)"
+   fi
+   ```
+
+3. **Install & initialize Rust config:**
+   ```bash
+   cargo install --path . --locked
+   commit --version
+   commit config init
+   commit config show
+   ```
+
+</details>
 
 ---
 
 ## Quick Start
 
-1. **Stage your changes in Git**:
-   ```bash
-   git add src/
-   ```
-
-2. **Run `commit`**:
-   ```bash
-   commit
-   ```
-
-3. **In Minimal mode (default)**:
-   ```text
-   ✔ Generated commit message in 00:04
-
-   PROPOSED COMMIT MESSAGE
-
-   Title: feat(auth): add session-based token authentication
-   Description: Implement bearer token validation for incoming API requests.
-   Tokens expire after 1 hour and are verified against Redis.
-
-   - Add TokenAuthenticator middleware
-   - Store session state in cache
-
-   ? What would you like to do? (Enter: commit, e: edit, r: regenerate, q: quit)
-    ❯  Commit with this message
-       Edit message
-       Regenerate
-       Cancel
-   ```
-
-4. Press <kbd>Enter</kbd> to accept and commit, <kbd>e</kbd> to edit, <kbd>r</kbd> to regenerate, or <kbd>q</kbd> to cancel.
-
----
-
-## Appearance Modes
-
-Commit supports exactly two appearance modes:
-
-### 1. Minimal (`minimal`) — Default
-- Fast, clean, ordinary terminal stream.
-- Zero screen clearing; leaves existing terminal scrollback intact.
-- Suitable for standard terminal workflows, tmux/screen, and CI/scripts.
-- Automatically respects `NO_COLOR` and dark/light backgrounds.
-
-### 2. Rich (`rich`) — Optional Full-Screen UI
-- Expressive, full-screen terminal interface powered by Prompt Toolkit.
-- Live progress feedback with animated indicators, styled metadata panels, and split layout.
-- Launch with the `-a rich` flag:
-  ```bash
-  commit -a rich
-  ```
-- Or set it as your persistent default:
-  ```bash
-  commit config set ui.appearance rich
-  ```
-
-*(Note: Standard mode has been completely removed in Commit 0.1.x in favor of the fast Minimal default and immersive Rich mode).*
-
----
-
-## Workflow Modes
-
-| Workflow | Flag | Description |
-|---|---|---|
-| **Guided** | Default (`-g`) | Displays staged summary, main menu, live generation, review screen, and editing options. |
-| **Quick** | `-q` / `--quick` | Bypasses the main menu, immediately generates the message, and prompts for quick confirmation. |
-| **Stdout** | `--stdout` | Prints the generated commit message text to standard output without committing or interactive prompts. |
-| **Dry Run** | `--dry-run` | Runs the full generation and preview workflow without writing anything to Git. |
-
----
-
-## Configuration
-
-Commit stores configuration in a standard TOML file:
-
-- **Linux / macOS**: `~/.config/commit/config.toml`
-- **Windows**: `%APPDATA%\commit\config.toml`
-
-### CLI Configuration Commands
+Stage your changes as usual, then launch the interactive TUI or generate headlessly:
 
 ```bash
-# View active configuration and source paths
-commit config show
-
-# Interactively edit settings via menu
-commit config
-
-# Set specific configuration keys
-commit config set model qwen2.5-coder:7b
-commit config set ui.appearance rich
-commit config set ui.mode quick
-commit config set ollama_url http://localhost:11434
-
-# Get a configuration value
-commit config get model
-
-# Unset a configuration key (resets to default)
-commit config unset model
+git add -p
+commit tui
 ```
 
-### Supported Settings
+Or run headless:
 
-| Configuration Key | Environment Variable | Default | Description |
-|---|---|---|---|
-| `model` | `COMMIT_MODEL` | `qwen2.5-coder:7b` | Generation model tag in Ollama |
-| `provider` | `COMMIT_PROVIDER` | `ollama` | Provider backend (`ollama`) |
-| `ollama_url` | `OLLAMA_URL` | `http://localhost:11434` | Ollama service API endpoint URL |
-| `ui.mode` | `COMMIT_UI_MODE` | `guided` | Workflow mode: `guided` or `quick` |
-| `ui.appearance` | `COMMIT_UI_APPEARANCE` | `minimal` | Appearance mode: `minimal` or `rich` |
-| `editor.command` | `COMMIT_EDITOR_COMMAND` | `None` (uses `$EDITOR`) | External editor command (`nvim`, `code --wait`, `nano`) |
-| `keep_alive` | `COMMIT_KEEP_ALIVE` | `5m` | Ollama model memory residency duration |
-| `timeout` | `COMMIT_TIMEOUT` | `120.0` | Overall generation deadline in seconds |
-| `connect_timeout` | `COMMIT_CONNECT_TIMEOUT` | `5.0` | HTTP connect timeout in seconds |
-| `read_timeout` | `COMMIT_READ_TIMEOUT` | `60.0` | HTTP read inactivity timeout in seconds |
-| — | `COMMIT_NUM_CTX` | `None` | Primary context window override in tokens (bypasses default 8,192 cap) |
-| — | `OLLAMA_NUM_CTX` | `None` | Secondary context window override in tokens (bypasses default 8,192 cap) |
+```bash
+commit generate --model qwen2.5-coder:3b
+```
 
-### Context Window Resolution Precedence
+---
 
-Commit determines the effective context window used for prompt budgeting and LLM requests according to the following precedence:
+## Interactive Terminal UI (`commit tui`)
 
-1. **Explicit User Environment**: `COMMIT_NUM_CTX` (highest precedence), followed by `OLLAMA_NUM_CTX`. When specified, these bypass the default safety cap.
-2. **Modelfile Configuration**: Any explicit `PARAMETER num_ctx <int>` configured in the model's Ollama Modelfile.
-3. **Model GGUF Metadata (Default Capped)**: The advertised architectural context length from GGUF metadata, safely capped at **8,192 tokens** by default to prevent excessive VRAM allocations and read timeouts on consumer hardware.
-4. **Safe Default Fallback**: Defaults to **8,192 tokens** if model discovery fails or the server endpoint cannot be queried.
+```bash
+commit tui
+commit tui --path /path/to/repository
+```
 
-The exact resolved context capacity is passed to Ollama in every API request under `options.num_ctx`, ensuring that pre-flight validation, chunk sizing, hierarchical reduction, and runtime inference always share a single source of truth.
+| Screen / Action | Key(s) | Description |
+|---|---|---|
+| Overview | `Enter` / `g` | Generate commit-message candidate(s) from staged changes |
+| Overview / Review | `m` | Open local model selector |
+| Overview / Paused / Error | `R` | Open checkpoint recovery screen |
+| Generation | `p` / `P` | Graceful pause / cancel-and-pause (saves checkpoint) |
+| Review | `↑`/`k`, `↓`/`j` | Navigate generated candidates |
+| Review | `PgUp`/`K`, `PgDn`/`J` | Scroll candidate message & diagnostics |
+| Review | `c` | Copy full commit message (subject + body + footers) |
+| Review | `r` | Open multiline **Regenerate With Feedback** (`Enter` newline, `Ctrl+S`/`Alt+Enter` submit) |
+| Review | `C` | Preview & explicitly confirm `git commit` |
+| Review | `U` | Commit and push with **two separate approvals** |
+| Recovery | `Enter`/`r`, `d` | Resume selected eligible checkpoint / discard (asks confirm) |
+| Global | `Esc`, `Ctrl+C`, `?`, `q` | Back/cancel, force cancel (or quit when idle), help, quit |
 
 ---
 
 ## CLI Reference
 
-```text
-Usage: commit [OPTIONS] COMMAND [ARGS]...
+| Command | Purpose |
+|---|---|
+| `commit tui [--path <DIR>]` | Launch interactive Ratatui interface |
+| `commit generate [OPTIONS]` | Generate candidate(s) without mutating Git state |
+| `commit snapshot [--format text\|json]` | Inspect staged Git snapshot without calling AI models |
+| `commit models [--format text\|json]` | List local Ollama availability, installed, and loaded models (read-only) |
+| `commit config [show\|init]` | Inspect effective config or write default TOML config |
+| `commit doctor [--format text\|json]` | Run sanitized Git, Ollama, hardware, and config diagnostics |
+| `commit git <SUBCOMMAND>` | Read-only inspection or human-approved Git operations |
 
-Options:
-  -v, --version           Show version and exit.
-  -q, --quick             Run quick commit workflow.
-  -g, --guided            Run guided commit workflow.
-  -a, --appearance <str>  Override appearance preset (minimal, rich).
-  -m, --model <str>       Override generation model.
-  --stdout                Output generated commit message to stdout without committing.
-  --dry-run               Generate and display commit message without committing.
-  -y, --yes               Skip confirmation prompts (Git hooks and GPG remain active).
-  --debug-generation      Expose detailed generation diagnostics and context metrics.
-  --help                  Show help message and exit.
+### Common `commit generate` options
 
-Commands:
-  doctor                  Run environment, Git, and configuration diagnostics.
-  config                  Inspect and modify Commit configuration settings.
-  update                  Check for or perform an in-place upgrade of Commit.
-```
+| Option | Default | Values / Notes |
+|---|---|---|
+| `--path <PATH>` | `.` | Path inside the target Git repository |
+| `--model <MODEL>` | configured | Explicitly pin a local Ollama model ID |
+| `--profile <PROFILE>` | `balanced` | `simple`, `balanced`, `quality` (controls budgets/effort, not writing style) |
+| `--style <STYLE>` | `detailed` | `detailed` (subject + overview + bullets) or `concise` |
+| `--convention <CONV>` | `conventional` | `conventional` (Conventional Commits) or `custom` |
+| `--strategy <STRATEGY>` | `single` | `single` or `hierarchical` (sequential analysis for large changes) |
+| `--count <1-5>` | `1` | Sequential candidate count (no invented ranking score) |
+| `--context <TEXT>` | none | Optional developer note (isolated from untrusted repo content) |
+| `--dry-run-plan` | off | Print planned analysis units, estimated input tokens, and limits without inference |
+| `--format <FORMAT>` | `text` | `text` or `json` |
 
----
-
-## Git Safety Guarantees
-
-Commit is engineered to preserve the integrity of your Git repository:
-
-1. **Only Staged Changes Are Analyzed**:
-   Commit inspects only files currently staged in the index (`git diff --cached`). Working tree modifications that have not been staged and untracked files are never inspected or committed.
-2. **Staged Snapshot Change Detection**:
-   Commit does *not* lock the Git index (Git provides no exclusive index lock for user interactions). Instead, Commit computes a cryptographic SHA-256 fingerprint of the staged files and current `HEAD` commit before generating a message. Right before executing `git commit`, Commit re-checks this fingerprint. If any file was staged, unstaged, or altered in the index during review, Commit halts, displays an error, and prevents committing stale state.
-3. **Explicit Authorization**:
-   Commit never runs `git commit` without your explicit authorization (pressing <kbd>Enter</kbd> on the review screen or passing `--yes`).
-4. **Git Hooks and Signing Preserved**:
-   Commit commits through standard Git mechanisms (`git commit -m ...`). Your repository's `pre-commit`, `commit-msg`, and `prepare-commit-msg` hooks, as well as GPG/SSH commit signatures, run exactly as they would with a manual `git commit`.
-5. **No Automatic Staging or Pushing**:
-   Commit never runs `git add` to stage unstaged changes, and never runs `git push`. You maintain exclusive control over your staging area and remote repository.
-6. **Zero Destructive Commands**:
-   Commit never invokes destructive Git commands (`git reset`, `git checkout`, `git restore`, `git clean`).
-
----
-
-## Diagnostics
-
-### System Health (`commit doctor`)
-
-If you encounter any issues with Git, Python, or Ollama connectivity, run:
+Examples:
 
 ```bash
-commit doctor
+# Preview strategy and estimated prompt size with zero model calls
+commit generate --strategy hierarchical --dry-run-plan --format json
+
+# Generate a concise commit message with explicit context
+commit generate --style concise --context "Part of the auth token refactor"
+
+# Generate 3 sequential candidates as machine-readable JSON
+commit generate --model qwen2.5-coder:3b --count 3 --format json
 ```
 
-`doctor` inspects:
-- Python version and interpreter executable path.
-- Git installation, version, and repository root.
-- Staged changes, unstaged changes, and untracked files count.
-- Configuration and history file paths.
-- Active model, provider, appearance, and Ollama endpoint connectivity.
+### Human-approved Git workflows (`commit git`)
 
-### Generation Diagnostics (`--debug-generation`)
-
-To inspect context budgeting, token accounting, chunk plans, and latency metrics in real time:
+Read-only inspection:
 
 ```bash
-commit --dry-run --debug-generation
+commit git status
+commit git status --format json
+commit git branches --format json
 ```
 
-Generation diagnostics displays:
-- **Model & Runtime**: Server version, architecture, quantization, advertised context length, and loaded runtime `num_ctx`.
-- **Staged Diff Breakdown**: Status-aware metrics separating eligible added/modified files from deleted files and deletion manifest volume.
-- **Context Budget Plan**: Safety margin, output reservation (`num_predict`), estimated overhead, and available diff budget.
-- **Diff Chunking Plan**: Total chunk count, chunk character distribution, and splitting boundary reasons.
-- **Operation Token Summary**: Total model requests, stage breakdown, cumulative provider-measured input and generated tokens, peak observed request tokens, and tokens per second.
-- **Per-Request Breakdown**: Pre-inference estimates vs. post-inference provider actuals (`prompt_eval_count`, `eval_count`, duration, and context utilization).
+State-changing commands require interactive confirmation or `--yes`, support `--dry-run` with zero mutations, and refuse non-interactive execution without `--yes`:
+
+```bash
+commit git commit --message "feat(auth): add token refresh" --dry-run
+commit git commit --message-file message.txt
+commit git push --remote origin --branch main
+commit git commit-push --message "feat(auth): add token refresh"
+commit git merge feature-branch --dry-run
+commit git merge feature-branch
+```
+
+- `commit` commits **only** the existing staged index (no auto-staging, `--amend`, or `--no-verify`).
+- `push` uses ordinary non-force fast-forward semantics only.
+- `commit-push` requires **separate approvals** for commit and push; cancelling or failing push preserves the local commit.
+- `merge` runs a non-mutating `git merge-tree --write-tree` preflight first and rejects dirty working trees, unfinished operations, unrelated histories, and conflicting merges.
 
 ---
 
-## Manual Verification Checklist
+## Configuration
 
-Developers and contributors can use this manual checklist to verify Commit 0.1.1:
+Commit uses schema-versioned TOML configuration:
+
+- **Global config (Linux):** `$XDG_CONFIG_HOME/commit/config.toml` (defaults to `~/.config/commit/config.toml`)
+- **Repository override:** `.commit.toml` inside the repository root
+- **Precedence:** `hard safety limits > global config > .commit.toml`  
+  Repository overrides may tighten resource/privacy limits but can **never** weaken safety ceilings, enable remote endpoints, or disable secret scanning.
 
 ```bash
-# 1. Fresh Installation Verification
-./install.sh --no-path  # On Windows: install.bat or .\install.ps1
-commit --version        # Should output: commit-ai version 0.1.1
-commit --help           # Should list --appearance (minimal, rich) and update command
-commit doctor           # Should report environment, git, and config health
-
-# 2. In-Place Update Verification
-commit update --check   # Should report whether an update is available
-commit update           # Should report 'Commit is already up to date' if no changes
-
-# 3. Appearance Preset Checks
-commit config show                    # Verify UI Appearance defaults to 'Minimal'
-commit --appearance standard          # Must be rejected: Error: Invalid appearance preset 'standard'
-commit --appearance rich --dry-run    # Verify full-screen Rich interface initializes
-commit --appearance minimal --dry-run # Verify in-place stream Minimal interface initializes
-
-# 4. Local Ollama Connectivity & Generation
-ollama list                           # Verify model is available (e.g. qwen2.5-coder:7b)
-git add <file>
-commit --dry-run                      # Verify message generates and renders preview
-
-# 5. Stdout Pipeline Check
-commit --stdout                       # Should output ONLY the generated commit message text
-
-# 6. Interactive Review: Edit, Regenerate, Cancel
-commit
-# In review menu:
-# - Press 'e': Verify structured or external editor opens and updates the message.
-# - Press 'r': Verify prompt accepts optional feedback, accumulates instructions across rounds, and regenerates.
-# - Press 'q' or Esc: Verify application exits cleanly without committing.
-
-# 7. Successful Commit Verification
-commit
-# Press Enter to commit. Run 'git log -1' to verify commit was made with hooks/signing.
-
-# 8. Stale Staged Snapshot Handling
-commit
-# While review prompt is open, in another terminal stage an additional change:
-# git add <other-file>
-# Return to Commit and press Enter:
-# Verify Commit detects the index mismatch, aborts, and offers to refresh/regenerate.
-
-# 9. Uninstallation Check
-./uninstall.sh          # On Windows: uninstall.bat or .\uninstall.ps1
-which commit            # Should report not found (or removed launcher)
+commit config init
+commit config show --format json
 ```
 
 ---
+
+## Validation, Safety & Privacy
+
+- **Deterministic validation ≠ semantic truth:** `Valid` means structural, convention, and evidence-reference checks passed — always review claims about behavior, breaking changes, tests, security, and performance.
+- **No destructive Git operations:** Commit never runs force push (`--force` / `--force-with-lease`), hard reset, `git clean`, `--no-verify`, `--amend`, automatic staging/unstaging, automatic conflict resolution, rebase, stash/pop, cherry-pick, or LLM-generated shell commands.
+- **Repository-state locking:** Mutating operations verify a repository-state fingerprint and acquire an exclusive `.commit-workflow.lock`.
+- **Credential & temp-file hygiene:** Git diagnostics redact embedded URL credentials; temporary message files use `0600` permissions on Unix and are cleaned up automatically.
+- **Prompt isolation & checkpoints:** Repository content is marked as untrusted input. Checkpoints use atomic JSON writes with BLAKE3 integrity verification and avoid storing raw diffs, source blobs, or rendered prompts by default.
+- **Honest external limits:** Commit enforces its own context, concurrency, timeout, and scheduling budgets. Server-side GPU VRAM, OS throttling, and Ollama termination after HTTP stream disconnect are **best-effort / observational** only.
+
+---
+
+## Current Limitations
+
+- **Single provider:** Local Ollama is the currently implemented inference provider; remote/cloud providers are not part of this local-first workflow.
+- **Language coverage:** Tree-sitter structural enrichment currently supports Rust, JavaScript, TypeScript/TSX, and Python. Other languages remain represented by diff evidence without AST enrichment.
+- **Approximate token estimates:** Preliminary context-budgeting uses character-based heuristics; actual provider-reported counts can be higher due to chat templates and system framing.
+- **Platform telemetry:** Hardware/thermal telemetry is strongest on Linux (with `nvidia-smi` for NVIDIA GPUs and sysfs thermal zones). Other platforms may report partial or unavailable readings.
+- **Large single-pass diffs:** Very large diffs may truncate under smaller output budgets; use `--strategy hierarchical` or `--profile quality` when needed.
+- **Default model selection:** No universal winner has been locked across all hardware — pin your preferred local model via `--model` or config.
+
+---
+
+## Supported Platforms
+
+| Platform / Target | Archive | Status for `v0.2.0` |
+|---|---|---|
+| **Linux `x86_64` (`x86_64-unknown-linux-gnu`)** | `.tar.gz` | Verified locally (build, tests, release archive, checksum, smoke tests) |
+| **Windows `x86_64` (`x86_64-pc-windows-msvc`)** | `.zip` (`commit.exe`) | Native `windows-latest` CI/release workflow configured; awaiting first CI run verification |
+
+*ARM64 and macOS release targets are not included in `v0.2.0`.*
+
+## Troubleshooting
+
+- **`commit` runs the old Python version:** Check `type -a commit` and remove/disable the legacy launcher or adjust `PATH` so `~/.cargo/bin` comes first.
+- **`Ollama unavailable`:** Confirm Ollama is running locally on loopback (`http://127.0.0.1:11434`) via `ollama list` and `commit doctor`.
+- **Large diff truncates or triggers `NeedsRevision`:** Re-run with `--strategy hierarchical` or `--profile quality`, or press `r` in `commit tui` to revise with feedback.
+- **CPU thermal pause during generation:** Commit pauses automatically at `95.0°C` and resumes once cooled to `<= 85.0°C`. Let the machine cool, switch to a smaller model, or use `--profile simple`.
+- **Incompatible legacy `config.toml`:** Back up `~/.config/commit/config.toml` and run `commit config init`.
+
+## Contributing & Reporting Issues
+
+Report bugs or feature requests on [GitHub Issues](https://github.com/Bookinheaven/Commit/issues). Before submitting a pull request, run the development checks below. Please do not include private diffs, tokens, or secrets in issue reports.
 
 ## License
 
-MIT License. See [LICENSE](LICENSE) for details.
+Licensed under the [MIT License](LICENSE). Copyright (c) 2026 BurnKnuckle.
+
+---
+
+## Development
+
+```bash
+cargo fmt --check
+cargo check --locked --all-targets
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
+```
+
+Tests are organized into six deterministic layers (Unit, Component Integration, Git Integration, Generation Contracts, TUI, and End-to-End Journeys) with no Ollama server or model downloads required. GitHub Actions CI runs every layer on both Linux `x86_64` and Windows `x86_64` MSVC on pushes, pull requests, and manual dispatches.
+
+Optional live-Ollama smoke tests are explicitly opt-in (`#[ignore]`):
+
+```bash
+cargo test --locked -- --ignored
+```
+
+Run reproducible benchmark validation checks (synthetic fixtures only, no model downloads):
+
+```bash
+python3 -m unittest benchmarks/tests/test_m3_6_extractor.py -v
+python3 -m benchmarks.validate_benchmarks
+```
+
+---
+
+## Uninstall
+
+```bash
+cargo uninstall commit
+```
+
+This removes only the Cargo-installed executable. It leaves your configuration, legacy backups, Ollama installation, and downloaded models intact.

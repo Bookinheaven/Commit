@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64 (ubuntu-latest)
+            os: ubuntu-latest
+            expected_host: x86_64-unknown-linux-gnu
+          - name: Windows x86_64 MSVC (windows-latest)
+            os: windows-latest
+            expected_host: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify toolchain and Git environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc -vV
+          cargo --version
+          git --version
+          host="$(rustc -vV | awk '/^host:/ { print $2 }')"
+          if [[ "${host}" != "${{ matrix.expected_host }}" ]]; then
+            echo "Expected host ${{ matrix.expected_host }}, got ${host}" >&2
+            exit 1
+          fi
+          git config --global user.name "CI Runner"
+          git config --global user.email "ci@commit.invalid"
+      - name: Verify formatting
+        run: cargo fmt --check
+      - name: Check all targets
+        run: cargo check --locked --all-targets
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Compile all test targets
+        run: cargo test --locked --all-targets --no-run
+      - name: Run layered test suite and write summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          {
+            echo "## ${{ matrix.name }} Test Summary"
+            echo ""
+            echo "- Live external dependencies: **none** (Ollama tests are opt-in \`#[ignore]\`)"
+            echo "- Expected host: \`${{ matrix.expected_host }}\`"
+            echo ""
+            echo "| Layer | Targets | Passed | Failed | Ignored | Duration (s) |"
+            echo "|---|---|---:|---:|---:|---:|"
+          } >> "${summary}"
+
+          run_layer() {
+            local layer="$1"
+            shift
+            local args=()
+            local labels=()
+            for t in "$@"; do
+              args+=(--test "${t}")
+              labels+=("${t}")
+            done
+            local start_s end_s elapsed out passed failed ignored
+            start_s="$(date +%s)"
+            out="$(cargo test --locked "${args[@]}" 2>&1)" || {
+              echo "${out}"
+              exit 1
+            }
+            end_s="$(date +%s)"
+            elapsed="$((end_s - start_s))"
+            echo "${out}"
+            passed="$(echo "${out}" | awk '/test result:/ { p+=$4 } END { print p+0 }')"
+            failed="$(echo "${out}" | awk '/test result:/ { f+=$6 } END { print f+0 }')"
+            ignored="$(echo "${out}" | awk '/test result:/ { i+=$8 } END { print i+0 }')"
+            echo "| ${layer} | ${labels[*]} | ${passed} | ${failed} | ${ignored} | ${elapsed} |" >> "${summary}"
+          }
+
+          run_layer "A: Unit" unit_core
+          run_layer "B: Component Integration" context_compiler_tests context_coverage_tests structural_analysis_tests environment_policy_tests routing_tests ollama_provider_tests supervisor_checkpoint_tests hierarchical_tests cli_config_tests
+          run_layer "C: Git Integration" git_snapshot_tests diff_engine_tests git_workflow_tests
+          run_layer "D: Generation Contracts" generation_tests detailed_style_tests feedback_regeneration_tests generation_contracts
+          run_layer "E: TUI" tui_tests tui_recovery_tests
+          run_layer "F: E2E Journeys" e2e_journeys
+
+          {
+            echo ""
+            echo "Ignored tests are strictly opt-in live-Ollama smoke tests (\`#[ignore]\`); run manually with \`cargo test --locked -- --ignored\` when a local Ollama server and model are available."
+          } >> "${summary}"
+      - name: Build release binary
+        run: cargo build --locked --release --bin commit

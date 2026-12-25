@@ -1,0 +1,909 @@
+//! Pure, Ratatui-independent TUI application state and transitions.
+//!
+//! Keeps all state transitions independently testable without an actual TTY,
+//! clipboard manager, GPU, or running Ollama instance.
+
+use crate::generation::{CommitMessageCandidate, GenerationFailure, GenerationResult};
+use crate::policy::ResourceProfile;
+use crate::provider::ProviderEvent;
+use crate::supervisor::{
+    CheckpointInspection, ExecutionFailureKind, OperationEvent, OperationEventKind, OperationState,
+    StageState,
+};
+use std::time::Duration;
+
+/// Active screen displayed by the TUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TuiScreen {
+    Overview,
+    ModelSelection,
+    Recovery,
+    ConfirmDiscardCheckpoint,
+    Generating,
+    ConfirmCancel,
+    Review,
+    RegenerateFeedback,
+    GitPreview,
+    GitPushConfirm,
+    GitResult,
+    Paused,
+    Error,
+    Help,
+}
+
+/// Non-sensitive summary of a checkpoint displayed in the recovery screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuiCheckpointItem {
+    pub operation_id: String,
+    pub short_id: String,
+    pub created_label: String,
+    pub updated_label: String,
+    pub status_label: String,
+    pub completed_stages_label: String,
+    pub pending_or_interrupted_label: String,
+    pub profile_label: String,
+    pub eligible: bool,
+    pub eligibility_reason: String,
+}
+
+impl TuiCheckpointItem {
+    /// Convert a supervisor [`CheckpointInspection`] into non-sensitive display metadata.
+    pub fn from_inspection(item: &CheckpointInspection) -> Self {
+        let short_id = shorten_operation_id(&item.operation_id);
+        let eligible = item.is_eligible();
+
+        if let Some(rec) = &item.record {
+            let total_stages = rec.route_stages.len();
+            let completed_ids: Vec<String> = rec
+                .completed_stages
+                .iter()
+                .map(|s| format!("#{}", s.stage_id))
+                .collect();
+            let completed_stages_label = if completed_ids.is_empty() {
+                format!("0/{total_stages} (none)")
+            } else {
+                format!(
+                    "{}/{} ({})",
+                    completed_ids.len(),
+                    total_stages,
+                    completed_ids.join(", ")
+                )
+            };
+
+            let pending_or_interrupted_label = if let Some(id) = rec.interrupted_stage_id {
+                format!("stage #{id} (interrupted)")
+            } else if let Some(id) = rec.pending_stage_id {
+                format!("stage #{id} (pending)")
+            } else if let Some((id, st)) = rec
+                .stage_states
+                .iter()
+                .find(|(_, s)| matches!(s, StageState::RestartRequired | StageState::Pending))
+            {
+                format!("stage #{id} ({st:?})")
+            } else {
+                "none".to_string()
+            };
+
+            let (status_label, eligibility_reason) = match &item.issue {
+                None => (
+                    format!("{:?}", rec.status),
+                    "eligible (revalidated on resume)".to_string(),
+                ),
+                Some(issue) => (issue.label().to_string(), issue.description()),
+            };
+
+            Self {
+                operation_id: item.operation_id.clone(),
+                short_id,
+                created_label: format_epoch_ms_utc(rec.created_at_epoch_ms),
+                updated_label: format_epoch_ms_utc(rec.updated_at_epoch_ms),
+                status_label,
+                completed_stages_label,
+                pending_or_interrupted_label,
+                profile_label: format!("{:?}", rec.resource_profile),
+                eligible,
+                eligibility_reason,
+            }
+        } else {
+            let (status_label, eligibility_reason) = match &item.issue {
+                Some(issue) => (issue.label().to_string(), issue.description()),
+                None => (
+                    "Unreadable".to_string(),
+                    "checkpoint record could not be loaded".to_string(),
+                ),
+            };
+            Self {
+                operation_id: item.operation_id.clone(),
+                short_id,
+                created_label: "n/a".to_string(),
+                updated_label: "n/a".to_string(),
+                status_label,
+                completed_stages_label: "n/a".to_string(),
+                pending_or_interrupted_label: "n/a".to_string(),
+                profile_label: "n/a".to_string(),
+                eligible: false,
+                eligibility_reason,
+            }
+        }
+    }
+}
+
+/// Shorten an operation identifier for compact list rendering.
+pub fn shorten_operation_id(op_id: &str) -> String {
+    if op_id.chars().count() <= 18 {
+        return op_id.to_string();
+    }
+    let chars: Vec<char> = op_id.chars().collect();
+    let head: String = chars[..9].iter().collect();
+    let tail: String = chars[chars.len() - 6..].iter().collect();
+    format!("{head}..{tail}")
+}
+
+/// Format Unix epoch milliseconds as UTC `YYYY-MM-DD HH:MM:SSZ` without extra dependencies.
+pub fn format_epoch_ms_utc(epoch_ms: u64) -> String {
+    if epoch_ms == 0 {
+        return "n/a".to_string();
+    }
+    let total_secs = epoch_ms / 1000;
+    let days = (total_secs / 86_400) as i64;
+    let secs_of_day = total_secs % 86_400;
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Compact model entry displayed in the model-selection view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuiModelItem {
+    pub model_id: String,
+    pub loaded: bool,
+    pub eligible: bool,
+    pub summary: String,
+    pub warnings: Vec<String>,
+}
+
+/// Compact overview of repository & staged changes on the initial screen.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TuiRepoSummary {
+    pub repo_label: String,
+    pub head_label: String,
+    pub staged_files: usize,
+    pub additions: u64,
+    pub deletions: u64,
+    pub hunks: usize,
+    pub storage_mode: String,
+    pub is_git_repo: bool,
+    pub repo_identity_fingerprint: Option<String>,
+    pub snapshot_fingerprint: Option<String>,
+    pub file_previews: Vec<String>,
+}
+
+/// Transient feedback banner shown in status area (never replaces authoritative results).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BannerKind {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusBanner {
+    pub kind: BannerKind,
+    pub message: String,
+}
+
+/// Pure UI state holding view selection, streaming preview, and authoritative results.
+#[derive(Debug, Clone)]
+pub struct TuiState {
+    pub screen: TuiScreen,
+    pub previous_screen: TuiScreen,
+    pub should_quit: bool,
+    pub dirty: bool,
+
+    // Context & configuration metadata (read-only view).
+    pub app_version: String,
+    pub repo: TuiRepoSummary,
+    pub profile: ResourceProfile,
+    pub convention_label: String,
+    pub candidate_count: usize,
+    pub ollama_available: bool,
+    pub ollama_version: Option<String>,
+    pub selected_model: Option<String>,
+    pub model_pinned_explicitly: bool,
+
+    // Model selector state.
+    pub models: Vec<TuiModelItem>,
+    pub model_cursor: usize,
+
+    // Checkpoint recovery state.
+    pub checkpoints: Vec<TuiCheckpointItem>,
+    pub checkpoint_cursor: usize,
+    pub recovery_return_screen: TuiScreen,
+    pub discard_target_op_id: Option<String>,
+    pub last_operation_id: Option<String>,
+
+    // Generation progress state (no fake percentages!).
+    pub operation_state: OperationState,
+    pub current_phase: String,
+    pub elapsed: Duration,
+    pub streaming_preview: String,
+    pub live_input_tokens: Option<u64>,
+    pub live_output_tokens: Option<u64>,
+    pub dropped_events: usize,
+    pub warnings: Vec<String>,
+    pub cancel_requested: bool,
+    pub active_generation: bool,
+
+    // Authoritative generation outcome & candidate review state.
+    pub last_result: Option<GenerationResult>,
+    pub candidates: Vec<CommitMessageCandidate>,
+    pub failures: Vec<GenerationFailure>,
+    pub candidate_cursor: usize,
+    pub candidate_scroll: u16,
+    pub show_candidate_detail: bool,
+    pub error_title: Option<String>,
+    pub error_detail: Option<String>,
+    pub partial_output: Option<String>,
+    pub checkpoint_retained: bool,
+    pub banner: Option<StatusBanner>,
+
+    // Feedback-guided regeneration state (scoped to the current session).
+    pub feedback_target_candidate_id: Option<String>,
+    pub feedback_target_index: Option<usize>,
+    pub feedback_target_subject: Option<String>,
+    pub feedback_input: String,
+    pub feedback_cursor_char: usize,
+    pub pending_revision: bool,
+
+    // Human-approved Git workflow state (never executes automatically).
+    pub git_pending_plan: Option<crate::git_workflow::GitOperationPlan>,
+    pub git_preview: Option<crate::git_workflow::GitOperationPreview>,
+    pub git_last_result: Option<crate::git_workflow::GitOperationResult>,
+    pub git_push_after_commit: bool,
+}
+
+impl TuiState {
+    pub fn new(
+        repo: TuiRepoSummary,
+        profile: ResourceProfile,
+        convention_label: String,
+        candidate_count: usize,
+        selected_model: Option<String>,
+    ) -> Self {
+        let model_pinned_explicitly = selected_model.is_some();
+        Self {
+            screen: TuiScreen::Overview,
+            previous_screen: TuiScreen::Overview,
+            should_quit: false,
+            dirty: true,
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            repo,
+            profile,
+            convention_label,
+            candidate_count,
+            ollama_available: false,
+            ollama_version: None,
+            selected_model,
+            model_pinned_explicitly,
+            models: Vec::new(),
+            model_cursor: 0,
+            checkpoints: Vec::new(),
+            checkpoint_cursor: 0,
+            recovery_return_screen: TuiScreen::Overview,
+            discard_target_op_id: None,
+            last_operation_id: None,
+            operation_state: OperationState::Created,
+            current_phase: "Idle".to_string(),
+            elapsed: Duration::ZERO,
+            streaming_preview: String::new(),
+            live_input_tokens: None,
+            live_output_tokens: None,
+            dropped_events: 0,
+            warnings: Vec::new(),
+            cancel_requested: false,
+            active_generation: false,
+            last_result: None,
+            candidates: Vec::new(),
+            failures: Vec::new(),
+            candidate_cursor: 0,
+            candidate_scroll: 0,
+            show_candidate_detail: true,
+            error_title: None,
+            error_detail: None,
+            partial_output: None,
+            checkpoint_retained: false,
+            banner: None,
+            feedback_target_candidate_id: None,
+            feedback_target_index: None,
+            feedback_target_subject: None,
+            feedback_input: String::new(),
+            feedback_cursor_char: 0,
+            pending_revision: false,
+            git_pending_plan: None,
+            git_preview: None,
+            git_last_result: None,
+            git_push_after_commit: false,
+        }
+    }
+
+    pub fn set_banner(&mut self, kind: BannerKind, message: impl Into<String>) {
+        self.banner = Some(StatusBanner {
+            kind,
+            message: message.into(),
+        });
+        self.dirty = true;
+    }
+
+    pub fn open_help(&mut self) {
+        if self.screen != TuiScreen::Help {
+            self.previous_screen = self.screen;
+            self.screen = TuiScreen::Help;
+            self.dirty = true;
+        }
+    }
+
+    pub fn close_help(&mut self) {
+        if self.screen == TuiScreen::Help {
+            self.screen = self.previous_screen;
+            self.dirty = true;
+        }
+    }
+
+    pub fn open_model_selection(&mut self) {
+        if self.active_generation {
+            self.set_banner(
+                BannerKind::Warning,
+                "Cannot change model while generation is active.",
+            );
+            return;
+        }
+        if self.screen != TuiScreen::ModelSelection {
+            self.previous_screen = self.screen;
+            self.screen = TuiScreen::ModelSelection;
+            if let Some(sel) = &self.selected_model
+                && let Some(idx) = self.models.iter().position(|m| &m.model_id == sel)
+            {
+                self.model_cursor = idx;
+            }
+            self.dirty = true;
+        }
+    }
+
+    pub fn move_up(&mut self) {
+        match self.screen {
+            TuiScreen::ModelSelection if self.model_cursor > 0 => {
+                self.model_cursor -= 1;
+                self.dirty = true;
+            }
+            TuiScreen::Recovery if self.checkpoint_cursor > 0 => {
+                self.checkpoint_cursor -= 1;
+                self.dirty = true;
+            }
+            TuiScreen::Review if self.candidate_cursor > 0 => {
+                self.candidate_cursor -= 1;
+                self.candidate_scroll = 0;
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn move_down(&mut self) {
+        match self.screen {
+            TuiScreen::ModelSelection if self.model_cursor + 1 < self.models.len() => {
+                self.model_cursor += 1;
+                self.dirty = true;
+            }
+            TuiScreen::Recovery if self.checkpoint_cursor + 1 < self.checkpoints.len() => {
+                self.checkpoint_cursor += 1;
+                self.dirty = true;
+            }
+            TuiScreen::Review if self.candidate_cursor + 1 < self.candidates.len() => {
+                self.candidate_cursor += 1;
+                self.candidate_scroll = 0;
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn set_checkpoints(&mut self, items: Vec<TuiCheckpointItem>) {
+        self.checkpoints = items;
+        if self.checkpoints.is_empty() {
+            self.checkpoint_cursor = 0;
+        } else if self.checkpoint_cursor >= self.checkpoints.len() {
+            self.checkpoint_cursor = self.checkpoints.len() - 1;
+        }
+        self.dirty = true;
+    }
+
+    pub fn open_recovery(&mut self, items: Vec<TuiCheckpointItem>) {
+        if self.active_generation {
+            self.set_banner(
+                BannerKind::Warning,
+                "Cannot open recovery while generation is active.",
+            );
+            return;
+        }
+        if self.screen != TuiScreen::Recovery {
+            self.recovery_return_screen = self.screen;
+            self.screen = TuiScreen::Recovery;
+        }
+        self.set_checkpoints(items);
+        self.dirty = true;
+    }
+
+    pub fn close_recovery(&mut self) {
+        if self.screen == TuiScreen::Recovery {
+            self.screen = self.recovery_return_screen;
+            self.dirty = true;
+        }
+    }
+
+    pub fn selected_checkpoint(&self) -> Option<&TuiCheckpointItem> {
+        self.checkpoints.get(self.checkpoint_cursor)
+    }
+
+    pub fn recoverable_checkpoint_count(&self) -> usize {
+        self.checkpoints.iter().filter(|c| c.eligible).count()
+    }
+
+    pub fn request_discard_confirmation(&mut self) {
+        if self.screen == TuiScreen::Recovery
+            && let Some(cp) = self.selected_checkpoint()
+        {
+            self.discard_target_op_id = Some(cp.operation_id.clone());
+            self.screen = TuiScreen::ConfirmDiscardCheckpoint;
+            self.dirty = true;
+        }
+    }
+
+    pub fn dismiss_discard_confirmation(&mut self) {
+        if self.screen == TuiScreen::ConfirmDiscardCheckpoint {
+            self.discard_target_op_id = None;
+            self.screen = TuiScreen::Recovery;
+            self.dirty = true;
+        }
+    }
+
+    pub fn scroll_detail_down(&mut self, lines: u16) {
+        if self.screen == TuiScreen::Review {
+            self.candidate_scroll = self.candidate_scroll.saturating_add(lines);
+            self.dirty = true;
+        }
+    }
+
+    pub fn scroll_detail_up(&mut self, lines: u16) {
+        if self.screen == TuiScreen::Review {
+            self.candidate_scroll = self.candidate_scroll.saturating_sub(lines);
+            self.dirty = true;
+        }
+    }
+
+    pub fn confirm_selected_model(&mut self) -> Option<String> {
+        let item = self.models.get(self.model_cursor)?;
+        if !item.eligible {
+            self.set_banner(
+                BannerKind::Warning,
+                format!("Model '{}' is not eligible for generation.", item.model_id),
+            );
+            return None;
+        }
+        let chosen = item.model_id.clone();
+        self.selected_model = Some(chosen.clone());
+        self.model_pinned_explicitly = true;
+        self.screen = self.previous_screen;
+        self.set_banner(BannerKind::Info, format!("Selected model: {chosen}"));
+        Some(chosen)
+    }
+
+    pub fn selected_candidate(&self) -> Option<&CommitMessageCandidate> {
+        self.candidates.get(self.candidate_cursor)
+    }
+
+    pub fn can_start_generation(&self) -> bool {
+        self.repo.is_git_repo
+            && self.repo.staged_files > 0
+            && self.ollama_available
+            && !self.active_generation
+    }
+
+    pub fn begin_generation(&mut self) {
+        self.active_generation = true;
+        self.cancel_requested = false;
+        self.screen = TuiScreen::Generating;
+        self.operation_state = OperationState::Preparing;
+        self.current_phase = phase_label(OperationState::Preparing).to_string();
+        self.elapsed = Duration::ZERO;
+        self.streaming_preview.clear();
+        self.live_input_tokens = None;
+        self.live_output_tokens = None;
+        self.dropped_events = 0;
+        self.error_title = None;
+        self.error_detail = None;
+        self.partial_output = None;
+        self.banner = None;
+        self.dirty = true;
+    }
+
+    pub fn request_cancel_confirmation(&mut self) {
+        if self.active_generation && self.screen != TuiScreen::ConfirmCancel {
+            self.previous_screen = self.screen;
+            self.screen = TuiScreen::ConfirmCancel;
+            self.dirty = true;
+        }
+    }
+
+    pub fn dismiss_cancel_confirmation(&mut self) {
+        if self.screen == TuiScreen::ConfirmCancel {
+            self.screen = self.previous_screen;
+            self.dirty = true;
+        }
+    }
+
+    /// Apply a supervisor/provider event (never treated as overriding final `GenerationResult`).
+    pub fn apply_operation_event(&mut self, event: OperationEvent) {
+        match event.kind {
+            OperationEventKind::OperationStateChanged { to, detail, .. } => {
+                self.operation_state = to;
+                if matches!(
+                    to,
+                    OperationState::Pausing | OperationState::Paused | OperationState::Resuming
+                ) && !detail.is_empty()
+                {
+                    self.current_phase = detail.clone();
+                    if to == OperationState::Resuming {
+                        self.streaming_preview.clear();
+                    }
+                } else {
+                    self.current_phase = phase_label(to).to_string();
+                }
+                if matches!(to, OperationState::Cancelling | OperationState::Cancelled) {
+                    self.cancel_requested = true;
+                }
+                if !detail.is_empty() && matches!(to, OperationState::Invalidated) {
+                    self.error_detail = Some(detail);
+                }
+            }
+            OperationEventKind::Provider { event, .. } => match *event {
+                ProviderEvent::TextDelta { text } => {
+                    // Bound streaming preview buffer to keep memory small.
+                    if self.streaming_preview.len() < 16_384 {
+                        self.streaming_preview.push_str(&text);
+                    }
+                }
+                ProviderEvent::Usage(usage) => {
+                    self.live_input_tokens = usage.input_tokens;
+                    self.live_output_tokens = usage.output_tokens;
+                }
+                ProviderEvent::Warning { message, .. } => {
+                    self.warnings.push(message);
+                }
+                ProviderEvent::Failed {
+                    partial_text,
+                    message,
+                    ..
+                } => {
+                    if !partial_text.is_empty() {
+                        self.partial_output = Some(partial_text);
+                    }
+                    if !message.is_empty() {
+                        self.error_detail = Some(message);
+                    }
+                }
+                _ => {}
+            },
+            OperationEventKind::Warning { message, .. } => {
+                self.warnings.push(message);
+            }
+            OperationEventKind::SnapshotInvalidated { reason } => {
+                self.operation_state = OperationState::Invalidated;
+                self.error_title = Some("Staged Snapshot Changed".to_string());
+                self.error_detail = Some(reason);
+            }
+            OperationEventKind::Failed { message, .. } => {
+                self.error_detail = Some(message);
+            }
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    /// Apply the authoritative [`GenerationResult`] when generation completes or stops.
+    pub fn apply_generation_result(&mut self, result: GenerationResult) {
+        self.active_generation = false;
+        self.operation_state = result.final_state;
+        self.checkpoint_retained = result.checkpoint_retained;
+        self.last_operation_id = Some(result.operation_id.clone());
+        self.failures = result.failures.clone();
+
+        match result.final_state {
+            OperationState::Completed if !result.candidates.is_empty() => {
+                if self.pending_revision && !self.candidates.is_empty() {
+                    let start_idx = self.candidates.len();
+                    for mut cand in result.candidates.clone() {
+                        // Ensure revised candidate IDs stay unique across repeated regenerations.
+                        if self
+                            .candidates
+                            .iter()
+                            .any(|existing| existing.candidate_id == cand.candidate_id)
+                        {
+                            cand.candidate_id =
+                                format!("{}-v{}", cand.candidate_id, self.candidates.len() + 1);
+                        }
+                        self.candidates.push(cand);
+                    }
+                    self.candidate_cursor = start_idx;
+                    self.candidate_scroll = 0;
+                    self.show_candidate_detail = true;
+                    self.current_phase = "Candidate review".to_string();
+                    self.screen = TuiScreen::Review;
+                    self.set_banner(
+                        BannerKind::Success,
+                        format!(
+                            "Added {} revised candidate(s) (total: {}). Compare with ↑/↓.",
+                            result.candidates.len(),
+                            self.candidates.len()
+                        ),
+                    );
+                } else {
+                    self.candidates = result.candidates.clone();
+                    self.candidate_cursor = 0;
+                    self.candidate_scroll = 0;
+                    self.show_candidate_detail = true;
+                    self.current_phase = "Candidate review".to_string();
+                    self.screen = TuiScreen::Review;
+                    self.set_banner(
+                        BannerKind::Success,
+                        format!(
+                            "Generated {} candidate(s). Human review required.",
+                            self.candidates.len()
+                        ),
+                    );
+                }
+                self.pending_revision = false;
+            }
+            OperationState::Paused => {
+                self.pending_revision = false;
+                self.current_phase = "Paused".to_string();
+                self.screen = TuiScreen::Paused;
+                self.set_banner(
+                    BannerKind::Warning,
+                    "Operation paused cleanly; checkpoint retained.",
+                );
+            }
+            OperationState::Cancelled => {
+                self.pending_revision = false;
+                self.current_phase = "Cancelled".to_string();
+                self.error_title = Some("Generation Cancelled".to_string());
+                self.error_detail = Some(
+                    "Client stream cancelled. Note: Ollama server-side abort is best-effort."
+                        .to_string(),
+                );
+                self.partial_output = result
+                    .failures
+                    .first()
+                    .and_then(|f| f.raw_partial_output.clone());
+                self.screen = TuiScreen::Error;
+            }
+            OperationState::Invalidated => {
+                self.pending_revision = false;
+                self.current_phase = "Invalidated".to_string();
+                let first = result.failures.first();
+                self.error_title = Some("Snapshot Invalidated".to_string());
+                self.error_detail = first.map(|f| f.message.clone()).or_else(|| {
+                    Some("Staged index or HEAD changed during generation.".to_string())
+                });
+                self.partial_output = first.and_then(|f| f.raw_partial_output.clone());
+                self.screen = TuiScreen::Error;
+            }
+            _ => {
+                self.pending_revision = false;
+                self.current_phase = "Failed".to_string();
+                let first = result.failures.first();
+                self.error_title = Some(match first.map(|f| f.kind) {
+                    Some(ExecutionFailureKind::TimedOut) => "Generation Timed Out".to_string(),
+                    Some(ExecutionFailureKind::ModelUnavailable) => "Model Unavailable".to_string(),
+                    _ => "Generation Failed".to_string(),
+                });
+                self.error_detail = first
+                    .map(|f| f.message.clone())
+                    .or_else(|| Some("No valid candidate produced.".to_string()));
+                self.partial_output = first.and_then(|f| f.raw_partial_output.clone());
+                self.screen = TuiScreen::Error;
+            }
+        }
+        self.last_result = Some(result);
+        self.dirty = true;
+    }
+
+    pub fn format_selected_message(&self) -> Option<String> {
+        self.selected_candidate().map(|c| c.message.format_plain())
+    }
+
+    /// Open the multiline feedback screen targeting the currently selected candidate.
+    pub fn open_feedback_input(&mut self) -> bool {
+        if self.active_generation {
+            self.set_banner(
+                BannerKind::Warning,
+                "Cannot start revision while generation is active.",
+            );
+            return false;
+        }
+        let Some(cand) = self.candidates.get(self.candidate_cursor) else {
+            return false;
+        };
+        self.feedback_target_candidate_id = Some(cand.candidate_id.clone());
+        self.feedback_target_index = Some(self.candidate_cursor);
+        self.feedback_target_subject = Some(cand.message.subject.clone());
+        self.feedback_input.clear();
+        self.feedback_cursor_char = 0;
+        self.screen = TuiScreen::RegenerateFeedback;
+        self.dirty = true;
+        true
+    }
+
+    /// Cancel feedback entry and return cleanly to candidate review without losing candidates.
+    pub fn cancel_feedback_input(&mut self) {
+        self.feedback_target_candidate_id = None;
+        self.feedback_target_index = None;
+        self.feedback_target_subject = None;
+        self.feedback_input.clear();
+        self.feedback_cursor_char = 0;
+        self.pending_revision = false;
+        self.screen = if self.candidates.is_empty() {
+            TuiScreen::Overview
+        } else {
+            TuiScreen::Review
+        };
+        self.dirty = true;
+    }
+
+    fn feedback_byte_index(&self, char_idx: usize) -> usize {
+        self.feedback_input
+            .char_indices()
+            .nth(char_idx)
+            .map(|(i, _)| i)
+            .unwrap_or(self.feedback_input.len())
+    }
+
+    pub fn feedback_insert_char(&mut self, ch: char) {
+        const MAX_FEEDBACK_CHARS: usize = 2_000;
+        if self.feedback_input.chars().count() >= MAX_FEEDBACK_CHARS {
+            return;
+        }
+        let idx = self.feedback_byte_index(self.feedback_cursor_char);
+        self.feedback_input.insert(idx, ch);
+        self.feedback_cursor_char += 1;
+        self.dirty = true;
+    }
+
+    pub fn feedback_insert_newline(&mut self) {
+        self.feedback_insert_char('\n');
+    }
+
+    pub fn feedback_backspace(&mut self) {
+        if self.feedback_cursor_char == 0 {
+            return;
+        }
+        let end = self.feedback_byte_index(self.feedback_cursor_char);
+        let start = self.feedback_byte_index(self.feedback_cursor_char - 1);
+        self.feedback_input.replace_range(start..end, "");
+        self.feedback_cursor_char -= 1;
+        self.dirty = true;
+    }
+
+    pub fn feedback_delete(&mut self) {
+        let len = self.feedback_input.chars().count();
+        if self.feedback_cursor_char >= len {
+            return;
+        }
+        let start = self.feedback_byte_index(self.feedback_cursor_char);
+        let end = self.feedback_byte_index(self.feedback_cursor_char + 1);
+        self.feedback_input.replace_range(start..end, "");
+        self.dirty = true;
+    }
+
+    pub fn feedback_move_left(&mut self) {
+        if self.feedback_cursor_char > 0 {
+            self.feedback_cursor_char -= 1;
+            self.dirty = true;
+        }
+    }
+
+    pub fn feedback_move_right(&mut self) {
+        if self.feedback_cursor_char < self.feedback_input.chars().count() {
+            self.feedback_cursor_char += 1;
+            self.dirty = true;
+        }
+    }
+
+    pub fn feedback_move_home(&mut self) {
+        let prefix: String = self
+            .feedback_input
+            .chars()
+            .take(self.feedback_cursor_char)
+            .collect();
+        if let Some(pos) = prefix.rfind('\n') {
+            self.feedback_cursor_char = prefix[..=pos].chars().count();
+        } else {
+            self.feedback_cursor_char = 0;
+        }
+        self.dirty = true;
+    }
+
+    pub fn feedback_move_end(&mut self) {
+        let chars: Vec<char> = self.feedback_input.chars().collect();
+        let mut i = self.feedback_cursor_char;
+        while i < chars.len() && chars[i] != '\n' {
+            i += 1;
+        }
+        self.feedback_cursor_char = i;
+        self.dirty = true;
+    }
+
+    /// Build a focused single-candidate [`RevisionContext`] and mark the next run as a revision.
+    pub fn take_revision_context(&mut self) -> Option<crate::generation::RevisionContext> {
+        let target_id = self
+            .feedback_target_candidate_id
+            .clone()
+            .or_else(|| self.selected_candidate().map(|c| c.candidate_id.clone()))?;
+        let target_msg = self
+            .candidates
+            .iter()
+            .find(|c| c.candidate_id == target_id)?
+            .message
+            .format_plain();
+        let fb = if self.feedback_input.trim().is_empty() {
+            None
+        } else {
+            Some(self.feedback_input.trim().to_string())
+        };
+        self.pending_revision = true;
+        self.feedback_target_candidate_id = None;
+        self.feedback_target_index = None;
+        self.feedback_target_subject = None;
+        self.feedback_input.clear();
+        self.feedback_cursor_char = 0;
+        Some(crate::generation::RevisionContext::new(
+            target_id, target_msg, fb,
+        ))
+    }
+}
+
+pub fn phase_label(state: OperationState) -> &'static str {
+    match state {
+        OperationState::Created => "Ready",
+        OperationState::Preparing => "1/8 Environment assessment",
+        OperationState::CapturingSnapshot => "2/8 Git snapshot",
+        OperationState::ProcessingDiff => "3/8 Diff processing",
+        OperationState::AnalyzingChanges => "4/8 Structural analysis",
+        OperationState::CompilingContext => "5/8 Context compilation",
+        OperationState::Routing => "6/8 Model evaluation & routing",
+        OperationState::Ready => "Starting inference",
+        OperationState::Executing => "7/8 Inference & validation",
+        OperationState::Pausing => "Pausing...",
+        OperationState::Paused => "Paused",
+        OperationState::Resuming => "Resuming...",
+        OperationState::Cancelling => "Cancelling...",
+        OperationState::Cancelled => "Cancelled",
+        OperationState::Completed => "8/8 Candidate review",
+        OperationState::Failed => "Failed",
+        OperationState::Invalidated => "Invalidated",
+    }
+}
