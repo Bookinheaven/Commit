@@ -69,7 +69,7 @@ jobs:
           name="commit-${tag}-${{ matrix.target }}"
           mkdir -p "dist/${name}"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "dist/${name}/"
-          cp README.md LICENSE CHANGELOG.md "dist/${name}/"
+          cp README.md LICENSE CHANGELOG.md install.sh uninstall.sh "dist/${name}/"
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
           (cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256")
           rm -rf "dist/${name}"
@@ -87,7 +87,7 @@ jobs:
           $stage = "dist/$name"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "$stage/"
-          Copy-Item README.md, LICENSE, CHANGELOG.md "$stage/"
+          Copy-Item README.md, LICENSE, CHANGELOG.md, install.ps1, uninstall.ps1 "$stage/"
           $zipPath = "dist/$name.zip"
           Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -Force
           $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()

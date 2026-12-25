@@ -389,8 +389,38 @@ python3 -m benchmarks.validate_benchmarks
 
 ## Uninstall
 
+### Release installer (`install.sh` / `install.ps1`)
+
+**Linux (`x86_64`):**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Bookinheaven/Commit/main/uninstall.sh | bash
+```
+
+Preview first or also remove config and checkpoints:
+
+```bash
+./uninstall.sh --dry-run
+./uninstall.sh --purge
+```
+
+**Windows (`x86_64`, PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/Bookinheaven/Commit/main/uninstall.ps1 | iex
+```
+
+Preview first or also remove config and checkpoints:
+
+```powershell
+.\uninstall.ps1 -DryRun
+.\uninstall.ps1 -Purge
+```
+
+### Installed via Cargo
+
 ```bash
 cargo uninstall commit
 ```
 
-This removes only the Cargo-installed executable. It leaves your configuration, legacy backups, Ollama installation, and downloaded models intact.
+By default, uninstalling removes only the `commit` executable (and the Windows User `PATH` entry for release installs). It leaves your configuration, checkpoints, legacy backups, Ollama installation, and downloaded models intact unless you pass `--purge` / `-Purge`.
