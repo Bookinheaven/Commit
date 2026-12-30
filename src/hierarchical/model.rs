@@ -43,9 +43,48 @@ pub struct AnalysisUnitEvidence {
     pub evidence_categories: Vec<EvidenceCategory>,
 }
 
+/// Deterministic strategy used to subdivide an oversized single staged file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SubFilePartitionStrategy {
+    /// Grouped by enclosing/associated changed AST symbols.
+    AstSymbolGroup,
+    /// Contiguous diff-hunk ranges when AST associations are unavailable/insufficient.
+    DiffHunkRange,
+    /// Bounded contiguous line ranges inside a single giant hunk (last resort).
+    ContiguousLineRange,
+}
+
+/// Deterministic, snapshot-bound sub-file partition assigned to one [`AnalysisUnit`].
+///
+/// Small files remain unpartitioned (`AnalysisUnit::sub_file_partition == None`).
+/// Shared boundary context is recorded explicitly in `shared_context_note` so it is
+/// never double-counted as independently covered evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubFilePartition {
+    pub partition_id: String,
+    pub snapshot_fingerprint: String,
+    pub file_path: RepoPath,
+    pub blob_oid: Option<String>,
+    pub strategy: SubFilePartitionStrategy,
+    pub part_index: usize,
+    pub part_count: usize,
+    pub hunk_indices: Vec<usize>,
+    pub symbol_names: Vec<String>,
+    /// Inclusive start / exclusive end 0-based indices into `DiffHunk::lines` when a single
+    /// oversized hunk is split across `ContiguousLineRange` partitions.
+    pub line_range: Option<(usize, usize)>,
+    pub estimated_diff_bytes: usize,
+    pub estimated_tokens: u64,
+    pub shared_context_note: Option<String>,
+    pub is_complete: bool,
+}
+
 /// Deterministic unit of staged files assigned to one bounded group-analysis request.
 ///
-/// Every staged file belongs to EXACTLY one primary [`AnalysisUnit`].
+/// Small/normal staged files belong to EXACTLY one primary [`AnalysisUnit`].
+/// An oversized single file whose diff exceeds the unit budget may be split into
+/// multiple deterministic [`SubFilePartition`] units aggregated back into one file
+/// summary before final synthesis.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnalysisUnit {
     pub unit_id: usize,
@@ -55,6 +94,7 @@ pub struct AnalysisUnit {
     pub subdivision_reason: Option<String>,
     pub files: Vec<AnalysisUnitFile>,
     pub evidence: AnalysisUnitEvidence,
+    pub sub_file_partition: Option<SubFilePartition>,
 }
 
 impl AnalysisUnit {
@@ -109,6 +149,28 @@ pub struct AnalysisUnitPlan {
     pub max_diff_bytes_per_unit: usize,
 }
 
+/// Deterministic sequential batch grouping analysis units within `max_units_per_batch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnalysisBatchPlan {
+    pub batch_id: usize,
+    pub unit_ids: Vec<usize>,
+    pub estimated_diff_bytes: usize,
+    pub estimated_tokens: u64,
+}
+
+/// Explicit classification distinguishing temporary resource pauses from permanent limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum InterruptionClassification {
+    /// Temporary pressure (thermal, memory, or pressure-tightened ceiling); safe to reassess & resume.
+    TemporaryResourcePressure,
+    /// Permanent policy/profile/hard-limit ceiling; cannot be bypassed through recovery.
+    PermanentPolicyLimit,
+    /// External interruption (cancellation, timeout, shutdown, or snapshot change).
+    ExternalInterruption,
+    /// Provider or validation failure during execution.
+    ExecutionFailure,
+}
+
 /// Explicit per-stage coverage tracking (never equates summaries with complete semantic proof).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnalysisCoverageReport {
@@ -116,12 +178,55 @@ pub struct AnalysisCoverageReport {
     pub parsed_by_diff: usize,
     pub structurally_analyzed: usize,
     pub included_in_units: usize,
+    /// Units successfully completed and validated (mutually exclusive with failed/interrupted/pending).
     pub summarized_units: usize,
     pub total_units: usize,
     pub summarized_files: usize,
     pub included_in_synthesis: usize,
     pub omitted_or_unsupported: usize,
     pub failed_units: usize,
+    #[serde(default)]
+    pub submitted_units: usize,
+    #[serde(default)]
+    pub validated_units: usize,
+    #[serde(default)]
+    pub interrupted_units: usize,
+    #[serde(default)]
+    pub pending_units: usize,
+    #[serde(default)]
+    pub parsed_hunks: usize,
+    #[serde(default)]
+    pub assigned_hunks: usize,
+    #[serde(default)]
+    pub fully_represented_hunks: usize,
+    #[serde(default)]
+    pub partially_represented_hunks: usize,
+    #[serde(default)]
+    pub omitted_hunks: usize,
+    #[serde(default)]
+    pub planned_partitions: usize,
+    #[serde(default)]
+    pub analyzed_partitions: usize,
+    #[serde(default)]
+    pub failed_partitions: usize,
+    #[serde(default)]
+    pub policy_rejected_partitions: usize,
+    #[serde(default)]
+    pub aggregated_file_summaries: usize,
+    #[serde(default)]
+    pub batch_count: usize,
+    #[serde(default)]
+    pub completed_batches: usize,
+    #[serde(default)]
+    pub partially_completed_batches: usize,
+    #[serde(default)]
+    pub paused_batches: usize,
+    #[serde(default)]
+    pub failed_batches: usize,
+    #[serde(default)]
+    pub pending_batches: usize,
+    #[serde(default)]
+    pub pending_synthesis: bool,
     pub is_complete: bool,
     pub notes: Vec<String>,
 }
@@ -515,7 +620,19 @@ pub struct ChangeGroupSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HierarchicalBudgetLimits {
     pub profile: ResourceProfile,
+    /// Single-batch unit ceiling (preserved for existing profile-recovery compatibility).
     pub max_analysis_units: usize,
+    /// Maximum units executed inside any single sequential batch.
+    #[serde(default)]
+    pub max_units_per_batch: usize,
+    /// Maximum sequential batches preferred under normal conditions (Simple=1, Balanced=2, Quality=3).
+    /// Additional sequential batches may be allowed up to `hard_max_batches()` when cumulative
+    /// token and safety budgets permit. Sequential batch count is NOT concurrency.
+    #[serde(default)]
+    pub max_batches: usize,
+    /// Preferred cumulative units across default batches (`max_units_per_batch * max_batches`).
+    #[serde(default)]
+    pub max_total_analysis_units: usize,
     pub max_requests_per_operation: usize,
     pub max_operation_input_tokens: u64,
     pub max_operation_output_tokens: u64,
@@ -535,6 +652,9 @@ impl HierarchicalBudgetLimits {
             ResourceProfile::Simple => Self {
                 profile,
                 max_analysis_units: 6,
+                max_units_per_batch: 6,
+                max_batches: 1,
+                max_total_analysis_units: 6,
                 max_requests_per_operation: 7,
                 max_operation_input_tokens: 24_576,
                 max_operation_output_tokens: 2_304,
@@ -547,6 +667,9 @@ impl HierarchicalBudgetLimits {
             ResourceProfile::Balanced => Self {
                 profile,
                 max_analysis_units: 12,
+                max_units_per_batch: 12,
+                max_batches: 2,
+                max_total_analysis_units: 24,
                 max_requests_per_operation: 13,
                 max_operation_input_tokens: 65_536,
                 max_operation_output_tokens: 5_120,
@@ -559,6 +682,9 @@ impl HierarchicalBudgetLimits {
             ResourceProfile::Quality => Self {
                 profile,
                 max_analysis_units: 20,
+                max_units_per_batch: 20,
+                max_batches: 3,
+                max_total_analysis_units: 60,
                 max_requests_per_operation: 21,
                 max_operation_input_tokens: 131_072,
                 max_operation_output_tokens: 10_240,
@@ -571,34 +697,81 @@ impl HierarchicalBudgetLimits {
         }
     }
 
+    /// Hard upper bound on sequential batches per profile to prevent runaway loops.
+    ///
+    /// Distinct from concurrency: high pressure shrinks `max_units_per_batch`, scaling
+    /// the allowed sequential batch count so total unit capacity stays bounded by the
+    /// profile's real hard unit cap and cumulative token budget rather than collapsing to 1.
+    pub fn hard_max_batches(&self) -> usize {
+        if self.max_units_per_batch == 0 || self.max_batches == 0 {
+            return 0;
+        }
+        let hard_units = match self.profile {
+            ResourceProfile::Simple => self.max_total_analysis_units.max(12),
+            ResourceProfile::Balanced => self.max_total_analysis_units.max(96),
+            ResourceProfile::Quality => self.max_total_analysis_units.max(320),
+        };
+        hard_units
+            .div_ceil(self.max_units_per_batch)
+            .max(self.max_batches)
+    }
+
+    /// Hard upper bound on total analysis units across all permitted sequential batches.
+    pub fn hard_max_total_analysis_units(&self) -> usize {
+        if self.max_units_per_batch == 0 {
+            return 0;
+        }
+        match self.profile {
+            ResourceProfile::Simple => self.max_total_analysis_units.max(12),
+            ResourceProfile::Balanced => self.max_total_analysis_units.max(96),
+            ResourceProfile::Quality => self.max_total_analysis_units.max(320),
+        }
+    }
+
     /// Tighten limits conservatively under elevated/high resource pressure.
+    ///
+    /// Sequential batch count is NOT concurrency: under elevated or high pressure we
+    /// reduce `max_units_per_batch` and cumulative token budgets, without collapsing
+    /// sequential `max_batches` to 1.
     pub fn adjust_for_pressure(&self, pressure: ResourcePressureLevel) -> (Self, Option<String>) {
         let mut adjusted = self.clone();
         match pressure {
             ResourcePressureLevel::Normal | ResourcePressureLevel::Unknown => (adjusted, None),
             ResourcePressureLevel::Elevated => {
                 adjusted.max_analysis_units = (adjusted.max_analysis_units * 3 / 4).max(1);
+                adjusted.max_units_per_batch = adjusted.max_analysis_units;
+                adjusted.max_total_analysis_units = adjusted
+                    .max_total_analysis_units
+                    .max(adjusted.max_units_per_batch);
                 adjusted.max_requests_per_operation = adjusted.max_analysis_units + 1;
                 adjusted.max_operation_input_tokens = (adjusted.max_operation_input_tokens * 3) / 4;
                 (
                     adjusted,
-                    Some("elevated resource pressure: tightened hierarchical unit and token limits by 25%".to_string()),
+                    Some("elevated resource pressure: tightened batch size and token limits by 25% (sequential batching retained)".to_string()),
                 )
             }
             ResourcePressureLevel::High => {
                 adjusted.max_analysis_units = (adjusted.max_analysis_units / 2).max(1);
+                adjusted.max_units_per_batch = adjusted.max_analysis_units;
+                // Keep sequential `max_batches` intact — reduce per-batch size, not sequential batching.
+                adjusted.max_total_analysis_units = adjusted
+                    .max_total_analysis_units
+                    .max(adjusted.max_units_per_batch);
                 adjusted.max_requests_per_operation = adjusted.max_analysis_units + 1;
                 adjusted.max_operation_input_tokens /= 2;
                 (
                     adjusted,
                     Some(
-                        "high resource pressure: halved hierarchical unit and token limits"
+                        "high resource pressure: halved per-batch unit limit and token budget (sequential batching retained)"
                             .to_string(),
                     ),
                 )
             }
             ResourcePressureLevel::Critical => {
                 adjusted.max_analysis_units = 0;
+                adjusted.max_units_per_batch = 0;
+                adjusted.max_batches = 0;
+                adjusted.max_total_analysis_units = 0;
                 adjusted.max_requests_per_operation = 0;
                 (
                     adjusted,
@@ -612,6 +785,33 @@ impl HierarchicalBudgetLimits {
     }
 }
 
+/// Preflight budget verdict separating safe fits, uncertainty, pressure halts, and hard violations.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PreflightVerdict {
+    #[default]
+    Fits,
+    Uncertain,
+    ExceedsBudget,
+    HaltedByPressure,
+}
+
+/// Complete heuristic preflight token estimate covering per-unit envelopes and final synthesis.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HierarchicalWorkloadEstimate {
+    pub per_unit_input_tokens_avg: u64,
+    pub unit_analysis_input_tokens: u64,
+    pub unit_analysis_output_tokens: u64,
+    pub synthesis_input_tokens: u64,
+    pub synthesis_output_tokens: u64,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub estimate_is_uncertain: bool,
+    pub uncertainty_note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limiting_resource: Option<String>,
+    pub verdict: PreflightVerdict,
+}
+
 /// Dry-run plan exposed before running any model calls (never fabricates durations).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HierarchicalAnalysisPlan {
@@ -620,16 +820,30 @@ pub struct HierarchicalAnalysisPlan {
     pub staged_file_count: usize,
     pub analysis_unit_count: usize,
     pub estimated_request_count: usize,
-    /// Estimated prompt tokens for this specific staged snapshot (NOT a provider-reported count).
+    /// Estimated total prompt tokens (request envelopes + evidence + synthesis; NOT provider-reported).
     pub estimated_prompt_tokens: u64,
     /// Configured / pressure-adjusted single-request input token ceiling.
     pub max_input_tokens: u64,
     /// Total operation-level input budget cap across all sequential requests.
     pub estimated_total_input_budget: u64,
     pub estimated_total_output_budget: u64,
+    #[serde(default)]
+    pub workload_estimate: HierarchicalWorkloadEstimate,
     pub max_analysis_units: usize,
     pub max_requests_per_operation: usize,
     pub pressure_level: ResourcePressureLevel,
+    #[serde(default)]
+    pub planned_partitions: usize,
+    #[serde(default)]
+    pub batch_count: usize,
+    #[serde(default)]
+    pub max_batches: usize,
+    #[serde(default)]
+    pub max_units_per_batch: usize,
+    #[serde(default)]
+    pub max_total_analysis_units: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub batches: Vec<AnalysisBatchPlan>,
     pub unit_labels: Vec<String>,
     pub known_omissions: Vec<String>,
     pub warnings: Vec<String>,
@@ -640,9 +854,283 @@ pub struct HierarchicalAnalysisPlan {
 pub struct StageTimingRecord {
     pub stage_label: String,
     pub unit_id: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<usize>,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub elapsed_ms: u64,
+}
+
+/// Default per-request input-token ceiling matching `policy::evaluator::baseline_for`.
+pub(crate) fn baseline_single_request_input_cap(profile: ResourceProfile) -> u64 {
+    match profile {
+        ResourceProfile::Simple => 3_072,
+        ResourceProfile::Balanced => 6_144,
+        ResourceProfile::Quality => 8_192,
+    }
+}
+
+/// Default per-request safety margin matching `policy::evaluator::baseline_for`.
+pub(crate) fn baseline_safety_margin_tokens(profile: ResourceProfile) -> u64 {
+    match profile {
+        ResourceProfile::Simple => 256,
+        ResourceProfile::Balanced => 384,
+        ResourceProfile::Quality => 512,
+    }
+}
+
+/// Check whether a workload fits a profile's effective (pressure-adjusted) limits,
+/// returning a typed `(limiting_reason, message)` pair when rejected.
+pub fn check_workload_fit_detailed(
+    eff: &HierarchicalBudgetLimits,
+    required_units: usize,
+    est_input_tokens: u64,
+    est_output_tokens: u64,
+    est_duration: Option<Duration>,
+) -> Result<(), (&'static str, String)> {
+    if eff.max_units_per_batch == 0 || eff.max_batches == 0 {
+        return Err((
+            "critical_pressure",
+            "critical resource pressure leaves zero batch capacity".to_string(),
+        ));
+    }
+    let hard_units = eff.hard_max_total_analysis_units();
+    let hard_batches = eff.hard_max_batches();
+    let needed_batches = required_units.div_ceil(eff.max_units_per_batch);
+    if required_units > hard_units || needed_batches > hard_batches {
+        return Err((
+            "hard_unit_limit",
+            format!(
+                "analysis requires {required_units} units ({needed_batches} batches), exceeding hard sequential limit ({hard_units} units, hard_max_batches={hard_batches}, per_batch={})",
+                eff.max_units_per_batch
+            ),
+        ));
+    }
+    if est_input_tokens > eff.max_operation_input_tokens {
+        return Err((
+            "cumulative_input_tokens",
+            format!(
+                "estimated cumulative input tokens ({est_input_tokens}) exceed limit ({})",
+                eff.max_operation_input_tokens
+            ),
+        ));
+    }
+    if est_output_tokens > eff.max_operation_output_tokens {
+        return Err((
+            "cumulative_output_tokens",
+            format!(
+                "estimated cumulative output tokens ({est_output_tokens}) exceed limit ({})",
+                eff.max_operation_output_tokens
+            ),
+        ));
+    }
+    if let Some(d) = est_duration
+        && d > eff.max_operation_deadline
+    {
+        return Err((
+            "operation_deadline",
+            format!(
+                "estimated cumulative duration ({}s) exceeds operation deadline ({}s)",
+                d.as_secs(),
+                eff.max_operation_deadline.as_secs()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Check whether a workload fits a profile's effective (pressure-adjusted) limits.
+///
+/// Shared by `compatible_profiles_for_workload()` and runtime planning so recommendations
+/// never drift from actual execution gating. Note: exact provider token counts and actual
+/// per-request latency cannot be known before execution; callers supply conservative estimates.
+pub fn check_workload_fit(
+    eff: &HierarchicalBudgetLimits,
+    required_units: usize,
+    est_input_tokens: u64,
+    est_output_tokens: u64,
+    est_duration: Option<Duration>,
+) -> Result<(), String> {
+    check_workload_fit_detailed(
+        eff,
+        required_units,
+        est_input_tokens,
+        est_output_tokens,
+        est_duration,
+    )
+    .map_err(|(_, msg)| msg)
+}
+
+/// Evaluate all three configured profiles (`Simple`, `Balanced`, `Quality`) under `pressure`
+/// and return structured compatibility rows distinguishing unit, input-token, output-token,
+/// deadline, and critical-pressure exhaustion.
+pub fn evaluate_profile_compatibility_matrix(
+    required_units: usize,
+    est_input_tokens: u64,
+    est_output_tokens: u64,
+    est_duration: Option<Duration>,
+    pressure: ResourcePressureLevel,
+) -> Vec<crate::generation::ProfileCompatibilityEntry> {
+    let candidates = [
+        ResourceProfile::Simple,
+        ResourceProfile::Balanced,
+        ResourceProfile::Quality,
+    ];
+    candidates
+        .into_iter()
+        .map(|profile| {
+            let base = HierarchicalBudgetLimits::for_profile(profile);
+            let (eff, _) = base.adjust_for_pressure(pressure);
+            let max_units = eff.hard_max_total_analysis_units();
+            match check_workload_fit_detailed(
+                &eff,
+                required_units,
+                est_input_tokens,
+                est_output_tokens,
+                est_duration,
+            ) {
+                Ok(()) => crate::generation::ProfileCompatibilityEntry {
+                    profile,
+                    effective_input_budget: eff.max_operation_input_tokens,
+                    estimated_input_tokens: est_input_tokens,
+                    effective_output_budget: eff.max_operation_output_tokens,
+                    estimated_output_tokens: est_output_tokens,
+                    required_units,
+                    max_analysis_units: max_units,
+                    fits: true,
+                    limiting_reason: None,
+                    verdict: "Fits".to_string(),
+                },
+                Err((code, _)) => {
+                    let verdict = match code {
+                        "critical_pressure" => "Halted (critical pressure)".to_string(),
+                        "hard_unit_limit" => {
+                            format!("Exceeds units ({required_units} > {max_units})")
+                        }
+                        "cumulative_input_tokens" => format!(
+                            "Exceeds input ({est_input_tokens} > {})",
+                            eff.max_operation_input_tokens
+                        ),
+                        "cumulative_output_tokens" => format!(
+                            "Exceeds output ({est_output_tokens} > {})",
+                            eff.max_operation_output_tokens
+                        ),
+                        "operation_deadline" => "Exceeds deadline".to_string(),
+                        other => format!("Rejected ({other})"),
+                    };
+                    crate::generation::ProfileCompatibilityEntry {
+                        profile,
+                        effective_input_budget: eff.max_operation_input_tokens,
+                        estimated_input_tokens: est_input_tokens,
+                        effective_output_budget: eff.max_operation_output_tokens,
+                        estimated_output_tokens: est_output_tokens,
+                        required_units,
+                        max_analysis_units: max_units,
+                        fits: false,
+                        limiting_reason: Some(code.to_string()),
+                        verdict,
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
+/// Dynamically compute compatible existing profiles that can execute `required_units`
+/// within all known workload budgets (units, sequential batches, input/output tokens,
+/// and optional estimated duration) under `pressure`.
+pub fn compatible_profiles_for_workload(
+    required_units: usize,
+    est_input_tokens: u64,
+    pressure: ResourcePressureLevel,
+    current_profile: ResourceProfile,
+) -> Vec<crate::generation::ProfileAlternative> {
+    // Pass minimum synthesis output reservation (128) as a conservative floor when caller
+    // has no explicit output-token estimate.
+    compatible_profiles_for_workload_full(
+        required_units,
+        est_input_tokens,
+        128,
+        None,
+        pressure,
+        current_profile,
+    )
+}
+
+/// Full variant of [`compatible_profiles_for_workload`] incorporating explicit output-token
+/// and duration estimates.
+pub fn compatible_profiles_for_workload_full(
+    required_units: usize,
+    est_input_tokens: u64,
+    est_output_tokens: u64,
+    est_duration: Option<Duration>,
+    pressure: ResourcePressureLevel,
+    current_profile: ResourceProfile,
+) -> Vec<crate::generation::ProfileAlternative> {
+    let candidates = [
+        ResourceProfile::Simple,
+        ResourceProfile::Balanced,
+        ResourceProfile::Quality,
+    ];
+    let mut out = Vec::new();
+    for profile in candidates {
+        if profile == current_profile {
+            continue;
+        }
+        let base = HierarchicalBudgetLimits::for_profile(profile);
+        let (eff, _) = base.adjust_for_pressure(pressure);
+        if check_workload_fit(
+            &eff,
+            required_units,
+            est_input_tokens,
+            est_output_tokens,
+            est_duration,
+        )
+        .is_ok()
+        {
+            out.push(crate::generation::ProfileAlternative {
+                profile,
+                max_analysis_units: eff.hard_max_total_analysis_units(),
+                estimated_request_count: required_units + 1,
+                estimated_operation_input_tokens: eff.max_operation_input_tokens,
+            });
+        }
+    }
+    out
+}
+
+/// Dynamically compute compatible existing profiles (`Simple`, `Balanced`, `Quality`)
+/// that can analyze `required_units` under `pressure`, excluding `current_profile`.
+///
+/// Never assumes `Quality` is always compatible and never weakens pressure limits.
+pub fn compatible_profiles_for_units(
+    required_units: usize,
+    pressure: ResourcePressureLevel,
+    current_profile: ResourceProfile,
+) -> Vec<crate::generation::ProfileAlternative> {
+    let candidates = [
+        ResourceProfile::Simple,
+        ResourceProfile::Balanced,
+        ResourceProfile::Quality,
+    ];
+    let mut out = Vec::new();
+    for profile in candidates {
+        if profile == current_profile {
+            continue;
+        }
+        let base = HierarchicalBudgetLimits::for_profile(profile);
+        let (eff, _) = base.adjust_for_pressure(pressure);
+        if eff.max_analysis_units >= required_units && eff.max_analysis_units > 0 {
+            let est_requests = (required_units + 1).min(eff.max_requests_per_operation);
+            out.push(crate::generation::ProfileAlternative {
+                profile,
+                max_analysis_units: eff.max_analysis_units,
+                estimated_request_count: est_requests,
+                estimated_operation_input_tokens: eff.max_operation_input_tokens,
+            });
+        }
+    }
+    out
 }
 
 /// Outcome returned by hierarchical group analysis + final synthesis.
@@ -678,4 +1166,18 @@ pub struct HierarchicalExecutionResult {
     pub synthesis_correction_attempted: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub synthesis_correction_applied: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_recovery: Option<crate::generation::ProfileRecoveryInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interruption_classification: Option<InterruptionClassification>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_input_token_budget: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_output_token_budget: Option<u64>,
+    #[serde(default)]
+    pub reused_units_from_checkpoint: usize,
+    #[serde(default)]
+    pub newly_executed_units: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_pressure_level: Option<ResourcePressureLevel>,
 }

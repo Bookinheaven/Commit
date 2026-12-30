@@ -360,10 +360,21 @@ fn ds09_deletion_compaction_and_hierarchical_units_fit_without_raising_limits() 
             pkg.cost.estimated_input_tokens + env_tokens,
         );
         assert_eq!(dry.max_input_tokens, max_in);
-        assert_eq!(
-            dry.estimated_prompt_tokens,
-            pkg.cost.estimated_input_tokens + env_tokens
-        );
+        if matches!(dry.strategy, ProcessingStrategy::HierarchicalSequential) {
+            assert_eq!(
+                dry.estimated_prompt_tokens,
+                dry.workload_estimate.total_input_tokens
+            );
+            assert!(
+                dry.estimated_prompt_tokens >= pkg.cost.estimated_input_tokens + env_tokens,
+                "hierarchical preflight estimate must include unit envelopes and synthesis"
+            );
+        } else {
+            assert_eq!(
+                dry.estimated_prompt_tokens,
+                pkg.cost.estimated_input_tokens + env_tokens
+            );
+        }
         assert_eq!(dry.max_analysis_units, h_limits.max_analysis_units);
         if matches!(dry.strategy, ProcessingStrategy::HierarchicalSequential) {
             assert!(dry.known_omissions.is_empty());
@@ -459,11 +470,216 @@ fn sixty_four_file_change_preserves_accounting_and_balances_subsystems() {
         rendered.estimated_tokens,
     );
     assert_eq!(dry.staged_file_count, 64);
-    assert!(!dry.known_omissions.is_empty());
     assert!(
-        dry.known_omissions[0].contains("subsystem-balanced selection"),
-        "expected transparent balanced-selection note, got {:?}",
+        dry.batch_count >= 2,
+        "expected Balanced multi-batch plan for >12 units, got batch_count={} units={}",
+        dry.batch_count,
+        plan.units.len()
+    );
+    assert!(
+        dry.known_omissions.is_empty(),
+        "expected zero omitted units within Balanced multi-batch cap ({}), got {:?}",
+        limits.max_total_analysis_units,
         dry.known_omissions
     );
+    assert!(
+        dry.warnings
+            .iter()
+            .any(|w| w.contains("bounded multi-batch execution")),
+        "expected multi-batch execution warning, got {:?}",
+        dry.warnings
+    );
+
+    // Under High pressure, sequential batching is RETAINED while per-batch size halves (12 -> 6).
+    let dry_high = build_dry_run_plan(
+        &plan,
+        &limits,
+        ResourcePressureLevel::High,
+        6_144,
+        rendered.estimated_tokens,
+    );
+    assert_eq!(dry_high.max_units_per_batch, 6);
+    assert!(
+        dry_high.batch_count >= dry.batch_count,
+        "High pressure must halve batch size without collapsing sequential batch_count to 1"
+    );
+    assert!(
+        dry_high.max_batches > 1,
+        "High pressure must not collapse sequential hard max_batches to 1"
+    );
+    if dry_high.workload_estimate.total_input_tokens <= dry_high.estimated_total_input_budget
+        && dry_high.workload_estimate.total_output_tokens <= dry_high.estimated_total_output_budget
+    {
+        assert!(
+            dry_high.known_omissions.is_empty(),
+            "expected zero omissions when workload fits within halved High-pressure token budget, got {:?}",
+            dry_high.known_omissions
+        );
+    } else {
+        assert!(
+            !dry_high.known_omissions.is_empty(),
+            "expected token-budget omission notice when workload exceeds halved High-pressure budget"
+        );
+    }
     assert!(backend.verify_snapshot_unchanged(&snap).unwrap());
+}
+
+#[test]
+fn evidence_audit_dedups_manifest_symbols_and_prioritizes_prod_over_tests() {
+    use commit::generation::ContextCoverageSummary;
+    use commit::generation::prompt::EvidenceCatalog;
+
+    let repo = common::TempRepo::with_files(
+        "ev_prod_vs_tests",
+        &[
+            (
+                "src/auth/validator.rs",
+                "pub fn verify_token(tok: &str) -> bool {\n    !tok.is_empty()\n}\n",
+            ),
+            (
+                "tests/auth_tests.rs",
+                "#[test]\nfn verify_token_works() {\n    assert!(true);\n}\n",
+            ),
+            ("docs/guide.md", "# Auth Guide\n\nInitial docs.\n"),
+            ("Cargo.lock", "name = \"demo\"\nversion = \"0.1.0\"\n"),
+        ],
+        "init",
+    );
+    repo.write_file(
+        "src/auth/validator.rs",
+        "pub fn verify_token(tok: &str) -> bool {\n    tok.starts_with(\"tok_\") && tok.len() >= 12\n}\n",
+    );
+    repo.write_file(
+        "tests/auth_tests.rs",
+        "#[test]\nfn verify_token_works() {\n    assert!(true);\n    let _x = 1;\n}\n",
+    );
+    repo.write_file(
+        "docs/guide.md",
+        "# Auth Guide\n\nUpdated docs with longer paragraph covering many details.\n",
+    );
+    repo.write_file("Cargo.lock", "name = \"demo\"\nversion = \"0.2.0\"\n");
+    repo.stage(&[
+        "src/auth/validator.rs",
+        "tests/auth_tests.rs",
+        "docs/guide.md",
+        "Cargo.lock",
+    ]);
+
+    let backend = SubprocessGitBackend;
+    let snap = backend.capture_snapshot(repo.path()).unwrap();
+    let diff = parse_snapshot_diff(&snap).unwrap();
+    let analysis = analyze_staged_changes(&backend, &snap, &diff);
+    let budget = PreliminaryBudget::new(6_144, 24_576).with_reservations(384, 384);
+    let pkg = compile_context_with_default_estimator(&snap, &diff, &analysis, &budget).unwrap();
+
+    // 1. Old/New identical symbol names must be deduplicated in ManifestSummaryEntry.
+    let auth_entry = pkg
+        .manifest_summary
+        .entries
+        .iter()
+        .find(|e| e.path.display_lossy() == "src/auth/validator.rs")
+        .unwrap();
+    assert_eq!(auth_entry.top_changed_symbols, vec!["fn verify_token"]);
+    assert_eq!(auth_entry.changed_symbol_count, 1);
+
+    // 2. Four-tier EvidenceCatalog ordering: src/ -> tests/ -> docs/ -> lockfile.
+    let cat = EvidenceCatalog::from_context_package(&pkg);
+    let ordered_files: Vec<&str> = cat
+        .prioritized_ids()
+        .into_iter()
+        .filter(|id| id.starts_with("file:"))
+        .collect();
+    assert_eq!(
+        ordered_files,
+        vec![
+            "file:src/auth/validator.rs",
+            "file:tests/auth_tests.rs",
+            "file:docs/guide.md",
+            "file:Cargo.lock",
+        ]
+    );
+
+    // 3. Honest primary coverage accounting.
+    let cov = ContextCoverageSummary::from_context_package(&pkg, "SinglePass");
+    assert_eq!(cov.primary_files_total, 1);
+    assert_eq!(cov.primary_files_full, 1);
+    assert_eq!(cov.primary_files_omitted, 0);
+    assert!(cov.omitted_primary_files.is_empty());
+
+    // 4. Actual provider prompt contains the real implementation change & paired symbol line.
+    let built = build_generation_prompt(
+        &pkg,
+        TaskPurpose::PrimaryGenerator,
+        &CommitConventionRules::default(),
+        &GenerationOptions::default(),
+        &[],
+    );
+    assert!(built.user_message.contains("tok.starts_with(\"tok_\")"));
+    assert!(built.user_message.contains("(modified, fn verify_token)"));
+}
+
+#[test]
+fn evidence_audit_docs_only_and_late_code_after_comments_preserved() {
+    // 1. Docs-only commit keeps full priority (no primary production file present).
+    let docs_repo = common::TempRepo::with_files(
+        "ev_docs_only",
+        &[("docs/setup.md", "# Setup\n\nOld instructions.\n")],
+        "init",
+    );
+    docs_repo.write_file(
+        "docs/setup.md",
+        "# Setup\n\nRun `commit doctor` before generating commit messages.\n",
+    );
+    docs_repo.stage(&["docs/setup.md"]);
+
+    let backend = SubprocessGitBackend;
+    let d_snap = backend.capture_snapshot(docs_repo.path()).unwrap();
+    let d_diff = parse_snapshot_diff(&d_snap).unwrap();
+    let d_ast = analyze_staged_changes(&backend, &d_snap, &d_diff);
+    let d_pkg = compile_context_with_default_estimator(
+        &d_snap,
+        &d_diff,
+        &d_ast,
+        &PreliminaryBudget::new(4_096, 16_384).with_reservations(256, 256),
+    )
+    .unwrap();
+    let d_prompt = build_generation_prompt(
+        &d_pkg,
+        TaskPurpose::PrimaryGenerator,
+        &CommitConventionRules::default(),
+        &GenerationOptions::default(),
+        &[],
+    );
+    assert!(d_prompt.user_message.contains("Run `commit doctor`"));
+
+    // 2. Adversarial hunk with 70 leading comment lines followed by real code edit
+    //    under tight partial-hunk budget must preserve the code line, not only comments.
+    let mut initial = String::new();
+    for i in 0..75 {
+        initial.push_str(&format!("// header comment line {i}\n"));
+    }
+    initial.push_str("pub fn compute_tax(amount: u64) -> u64 {\n    amount / 10\n}\n");
+
+    let mut updated = String::new();
+    for i in 0..75 {
+        updated.push_str(&format!("// updated license comment line {i}\n"));
+    }
+    updated.push_str("pub fn compute_tax(amount: u64) -> u64 {\n    amount * 15 / 100\n}\n");
+
+    let adv_repo =
+        common::TempRepo::with_files("ev_late_code", &[("src/tax.rs", &initial)], "init");
+    adv_repo.write_file("src/tax.rs", &updated);
+    adv_repo.stage(&["src/tax.rs"]);
+
+    let a_snap = backend.capture_snapshot(adv_repo.path()).unwrap();
+    let a_diff = parse_snapshot_diff(&a_snap).unwrap();
+    let a_ast = analyze_staged_changes(&backend, &a_snap, &a_diff);
+    let tight = PreliminaryBudget::new(1_100, 4_000).with_reservations(128, 128);
+    let a_pkg = compile_context_with_default_estimator(&a_snap, &a_diff, &a_ast, &tight).unwrap();
+    let a_rendered = render_context_package(&a_pkg, &ApproxCharsPerTokenEstimator::default());
+    assert!(
+        a_rendered.text.contains("amount * 15 / 100"),
+        "expected late substantive code change to survive comment-heavy partial hunk:\n{}",
+        a_rendered.text
+    );
 }
