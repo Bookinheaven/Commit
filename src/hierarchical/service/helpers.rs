@@ -41,6 +41,9 @@ pub(super) fn failed_empty_result(
             max_batches: req.limits.max_batches,
             max_units_per_batch: req.limits.max_units_per_batch,
             max_total_analysis_units: req.limits.max_total_analysis_units,
+            workload_mode: req.limits.workload_mode,
+            requires_workload_approval: false,
+            approval_preview: None,
             workload_estimate: Default::default(),
             batches: Vec::new(),
             unit_labels: Vec::new(),
@@ -69,6 +72,7 @@ pub(super) fn failed_empty_result(
         reused_units_from_checkpoint: 0,
         newly_executed_units: 0,
         current_pressure_level: None,
+        workload_approval_preview: None,
     }
 }
 

@@ -148,7 +148,7 @@ pub(crate) fn group_analysis_system_prompt() -> String {
     .join("\n")
 }
 
-pub(super) fn build_group_analysis_prompt(
+pub(crate) fn build_group_analysis_prompt(
     unit: &AnalysisUnit,
     rendered_context: &str,
     catalog: &EvidenceCatalog,

@@ -221,7 +221,7 @@ pub fn build_analysis_unit_plan(
                 if uf.raw_diff_bytes > max_bytes
                     && let Some(fd) = diff_map.get(only_path).copied()
                 {
-                    let target_part_bytes = max_bytes.clamp(4_096, 18_432);
+                    let target_part_bytes = max_bytes.clamp(4_096, 12_288);
                     let fa_opt = ast_map.get(only_path).copied();
                     let sub_parts = partition_oversized_file(
                         snapshot.fingerprint.as_str(),
@@ -572,14 +572,34 @@ pub fn estimate_hierarchical_workload_with_cap(
         0
     };
 
-    // Synthesis request envelope: system instructions + rules header + compact per-slot summary.
-    let synth_sys_header = 510u64;
-    let synth_in = synth_sys_header.saturating_add((unit_count as u64).saturating_mul(55));
-    // Expected synthesis output: header/overview + per-bullet prose, capped conservatively.
-    let synth_out_cap = eff_limits.per_unit_output_tokens.clamp(384, 768);
-    let synth_out = 85u64
-        .saturating_add((unit_count as u64).saturating_mul(18))
-        .min(synth_out_cap);
+    // Bounded multi-stage synthesis accounting (matches `MAX_SLOTS_PER_SYNTHESIS_GROUP = 8`).
+    let synth_group_cap = 8usize;
+    let est_slots = unit_count.max(1);
+    let (synth_in, synth_out) = if est_slots > synth_group_cap {
+        let group_count = est_slots.div_ceil(synth_group_cap) as u64;
+        // Stage A: bounded group-synthesis requests (system ~230 + ~8 slots * 55 tok each).
+        let group_in = group_count
+            .saturating_mul(230)
+            .saturating_add((est_slots as u64).saturating_mul(55));
+        let group_out = (est_slots as u64)
+            .saturating_mul(18)
+            .saturating_add(group_count.saturating_mul(24));
+        // Stage B: 1 compact final header/overview synthesis request.
+        let hdr_in = 320u64.saturating_add((est_slots as u64).saturating_mul(22));
+        let hdr_out = eff_limits.per_unit_output_tokens.min(140);
+        (
+            group_in.saturating_add(hdr_in),
+            group_out.saturating_add(hdr_out),
+        )
+    } else {
+        let synth_sys_header = 510u64;
+        let s_in = synth_sys_header.saturating_add((unit_count as u64).saturating_mul(55));
+        let synth_out_cap = eff_limits.per_unit_output_tokens.clamp(384, 768);
+        let s_out = 85u64
+            .saturating_add((unit_count as u64).saturating_mul(18))
+            .min(synth_out_cap);
+        (s_in, s_out)
+    };
 
     let total_in = unit_in_total.saturating_add(synth_in);
     let total_out = unit_out_total.saturating_add(synth_out);
@@ -780,12 +800,20 @@ pub fn build_dry_run_plan(
         }
     };
 
+    let synth_group_cap = crate::hierarchical::service::MAX_SLOTS_PER_SYNTHESIS_GROUP;
+    let synth_reqs = if unit_count > synth_group_cap {
+        unit_count.div_ceil(synth_group_cap).saturating_add(1)
+    } else {
+        1
+    };
     let eff_max_requests = if is_halted_by_pressure {
         0
     } else if batch_count > 1 {
-        hard_total_cap.saturating_add(1)
+        hard_total_cap.saturating_add(synth_reqs)
     } else {
-        eff_limits.max_requests_per_operation
+        eff_limits
+            .max_requests_per_operation
+            .saturating_add(synth_reqs.saturating_sub(1))
     };
     let estimated_request_count = match strategy {
         ProcessingStrategy::DirectSinglePass => 1,
@@ -793,7 +821,9 @@ pub fn build_dry_run_plan(
             if eff_limits.max_analysis_units == 0 || hard_total_cap == 0 {
                 0
             } else {
-                (capped_units + 1).min(eff_max_requests)
+                capped_units
+                    .saturating_add(synth_reqs)
+                    .min(eff_max_requests)
             }
         }
     };
@@ -802,6 +832,96 @@ pub fn build_dry_run_plan(
     let est_out = match strategy {
         ProcessingStrategy::DirectSinglePass => eff_limits.per_unit_output_tokens,
         ProcessingStrategy::HierarchicalSequential => eff_limits.max_operation_output_tokens,
+    };
+
+    let planned_partitions = unit_plan
+        .units
+        .iter()
+        .filter(|u| u.sub_file_partition.is_some())
+        .count();
+    let requires_workload_approval = limits.workload_mode.requires_explicit_approval()
+        && strategy == ProcessingStrategy::HierarchicalSequential;
+    let approval_preview = if strategy == ProcessingStrategy::HierarchicalSequential
+        && (limits.workload_mode.requires_explicit_approval()
+            || exceeds_input_tokens
+            || exceeds_output_tokens
+            || exceeds_hard_cap)
+        && !is_halted_by_pressure
+    {
+        let preview_mode = if limits.workload_mode.requires_explicit_approval() {
+            limits.workload_mode
+        } else {
+            crate::policy::WorkloadMode::Extended
+        };
+        let target_limits = if limits.workload_mode.requires_explicit_approval() {
+            limits.to_resolved_workload()
+        } else {
+            crate::policy::resolve_workload_limits(
+                crate::policy::WorkloadMode::Extended,
+                limits.profile,
+                None,
+                &crate::policy::WorkloadSafetyCeilings::default(),
+            )
+            .unwrap_or_else(|_| limits.to_resolved_workload())
+        };
+        let ext_budget_limits =
+            HierarchicalBudgetLimits::for_profile_and_workload(limits.profile, &target_limits);
+        let ext_est = estimate_hierarchical_workload_with_cap(
+            unit_plan,
+            &ext_budget_limits,
+            total_estimated_diff_tokens,
+            Some(available_single_pass_tokens),
+        );
+        let preview_batches = build_analysis_batches(unit_plan, per_batch_cap.max(1)).len();
+        let envelope = target_limits.to_envelope("", &unit_plan.snapshot_fingerprint.to_string());
+        let fits_target = crate::hierarchical::model::check_workload_fit(
+            &ext_budget_limits,
+            unit_count,
+            ext_est.total_input_tokens,
+            ext_est.total_output_tokens,
+            None,
+        )
+        .is_ok();
+        if limits.workload_mode.requires_explicit_approval() || fits_target {
+            Some(crate::policy::WorkloadApprovalPreview {
+                staged_file_count: unit_plan.total_staged_files,
+                analysis_unit_count: unit_count,
+                planned_partitions,
+                batch_count: preview_batches,
+                estimated_unit_input_tokens: ext_est.unit_analysis_input_tokens,
+                estimated_unit_output_tokens: ext_est.unit_analysis_output_tokens,
+                estimated_synthesis_input_tokens: ext_est.synthesis_input_tokens,
+                estimated_synthesis_output_tokens: ext_est.synthesis_output_tokens,
+                estimated_total_input_tokens: ext_est.total_input_tokens,
+                estimated_total_output_tokens: ext_est.total_output_tokens,
+                estimated_duration_note: format!(
+                    "not fabricated (depends on local model speed & thermals); capped at {}s operation deadline",
+                    target_limits.max_duration_secs
+                ),
+                generation_profile: limits.profile,
+                requested_mode: preview_mode,
+                current_pressure: pressure,
+                main_factors: vec![
+                    format!(
+                        "{unit_count} sequential analysis units ({planned_partitions} sub-file partitions)"
+                    ),
+                    format!(
+                        "{preview_batches} sequential batches (max {}/batch; concurrency=1)",
+                        per_batch_cap.max(1)
+                    ),
+                    format!(
+                        "per-request input cap {available_single_pass_tokens} tokens preserved strictly"
+                    ),
+                ],
+                uncertainty_note: ext_est.uncertainty_note,
+                requires_explicit_approval: true,
+                envelope,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
     };
 
     HierarchicalAnalysisPlan {
@@ -818,15 +938,14 @@ pub fn build_dry_run_plan(
         max_analysis_units: eff_limits.max_analysis_units,
         max_requests_per_operation: eff_max_requests,
         pressure_level: pressure,
-        planned_partitions: unit_plan
-            .units
-            .iter()
-            .filter(|u| u.sub_file_partition.is_some())
-            .count(),
+        planned_partitions,
         batch_count,
         max_batches: hard_max_batches,
         max_units_per_batch: per_batch_cap,
         max_total_analysis_units: hard_total_cap,
+        workload_mode: limits.workload_mode,
+        requires_workload_approval,
+        approval_preview,
         batches,
         unit_labels: unit_plan
             .units
@@ -1056,6 +1175,654 @@ fn estimate_hunk_bytes(h: &crate::diff::DiffHunk) -> usize {
     h.lines.iter().map(|l| l.bytes.len() + 2).sum::<usize>() + 64
 }
 
+/// Derive a safe initial raw-diff byte ceiling for one analysis unit directly from the
+/// effective per-request input allowance (never hardcoded to a single profile/model).
+pub fn effective_max_diff_bytes_for_rendered_budget(
+    max_estimated_input_tokens: u64,
+    output_tokens: u64,
+    safety_margin_tokens: u64,
+    envelope_reserve_tokens: u64,
+    chars_per_token: u64,
+) -> usize {
+    let cpt = chars_per_token.max(1);
+    let usable_tokens = max_estimated_input_tokens
+        .saturating_sub(output_tokens)
+        .saturating_sub(safety_margin_tokens)
+        .saturating_sub(envelope_reserve_tokens)
+        .max(256);
+    // Reserve ~25% headroom for manifest headers, AST symbols/imports, and evidence-ID lines.
+    let diff_tokens = (usable_tokens * 3) / 4;
+    diff_tokens.saturating_mul(cpt).clamp(2_048, 32_768) as usize
+}
+
+/// Diagnostics from the rendered-context-fit partitioning pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RenderedPartitionDiagnostics {
+    pub initial_unit_count: usize,
+    pub final_unit_count: usize,
+    pub split_iterations: usize,
+    pub max_estimated_request_tokens: u64,
+    pub indivisible_units: Vec<String>,
+    pub total_changed_lines: usize,
+    pub assigned_changed_lines: usize,
+    pub duplicate_changed_line_assignments: usize,
+    pub changed_line_gap_count: usize,
+}
+
+/// Count `(file_path, hunk_index, line_idx)` changed lines (`Added | Deleted`) in `parsed_diff`.
+pub fn audit_changed_line_assignments(
+    parsed_diff: &ParsedStagedDiff,
+    plan: &AnalysisUnitPlan,
+) -> (usize, usize, usize, usize) {
+    let mut all_changed: BTreeSet<(String, usize, usize)> = BTreeSet::new();
+    let mut hunk_map: BTreeMap<(String, usize), Vec<usize>> = BTreeMap::new();
+    for f in &parsed_diff.files {
+        let p = f.change.path.display_lossy();
+        for (hi, h) in f.hunks.iter().enumerate() {
+            let mut cl = Vec::new();
+            for (li, line) in h.lines.iter().enumerate() {
+                if matches!(
+                    line.kind,
+                    crate::diff::DiffLineKind::Added | crate::diff::DiffLineKind::Removed
+                ) {
+                    all_changed.insert((p.clone(), hi, li));
+                    cl.push(li);
+                }
+            }
+            hunk_map.insert((p.clone(), hi), cl);
+        }
+    }
+
+    let mut assigned_once: BTreeSet<(String, usize, usize)> = BTreeSet::new();
+    let mut duplicates = 0usize;
+    for u in &plan.units {
+        if let Some(sp) = &u.sub_file_partition {
+            let p = sp.file_path.display_lossy();
+            if let Some((s, e)) = sp.line_range {
+                if let Some(&hi) = sp.hunk_indices.first()
+                    && let Some(cl) = hunk_map.get(&(p.clone(), hi))
+                {
+                    for &li in cl {
+                        if li >= s && li < e && !assigned_once.insert((p.clone(), hi, li)) {
+                            duplicates += 1;
+                        }
+                    }
+                }
+            } else {
+                for &hi in &sp.hunk_indices {
+                    if let Some(cl) = hunk_map.get(&(p.clone(), hi)) {
+                        for &li in cl {
+                            if !assigned_once.insert((p.clone(), hi, li)) {
+                                duplicates += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for f in &u.files {
+                let p = f.path.display_lossy();
+                for hi in 0..f.hunk_count {
+                    if let Some(cl) = hunk_map.get(&(p.clone(), hi)) {
+                        for &li in cl {
+                            if !assigned_once.insert((p.clone(), hi, li)) {
+                                duplicates += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let gaps = all_changed.difference(&assigned_once).count();
+    (all_changed.len(), assigned_once.len(), duplicates, gaps)
+}
+
+/// Authoritatively verify every candidate analysis unit against the **real** context compiler,
+/// renderer, and group-analysis prompt builder. Any unit whose serialized request exceeds
+/// `prelim_budget.max_estimated_input_tokens` OR suffers omitted/partial diff hunks inside
+/// `compile_context()` is recursively split along deterministic multi-file -> AST/hunk ->
+/// contiguous line-range boundaries until every partition fits or hits a genuine indivisible limit.
+#[allow(clippy::too_many_arguments)]
+pub fn refine_unit_plan_for_rendered_budget(
+    snapshot: &RepositorySnapshot,
+    parsed_diff: &ParsedStagedDiff,
+    analysis: &StructuralAnalysis,
+    initial_plan: AnalysisUnitPlan,
+    max_request_input_tokens: u64,
+    max_serialized_bytes: usize,
+    output_tokens: u64,
+    safety_margin_tokens: u64,
+) -> (AnalysisUnitPlan, RenderedPartitionDiagnostics) {
+    use crate::context::{
+        ApproxCharsPerTokenEstimator, DecisionOutcome, EvidenceUnitKind, PreliminaryBudget,
+        TokenEstimator, compile_context_with_default_estimator, render_context_package,
+    };
+    use crate::generation::prompt::EvidenceCatalog;
+    use crate::hierarchical::service::group_analysis::{
+        build_focused_group_catalog, build_group_analysis_prompt,
+    };
+    use crate::hierarchical::service::helpers::estimate_group_prompt_envelope_tokens_for_unit;
+    use crate::hierarchical::service::partition_slice::{
+        slice_analysis_for_partition, slice_parsed_diff_for_partition, slice_snapshot,
+    };
+
+    let diff_by_path: BTreeMap<&RepoPath, &ParsedFileDiff> = parsed_diff
+        .files
+        .iter()
+        .map(|f| (&f.change.path, f))
+        .collect();
+    let ast_by_path: BTreeMap<&RepoPath, &FileStructuralAnalysis> =
+        analysis.files.iter().map(|a| (&a.file_path, a)).collect();
+    let estimator = ApproxCharsPerTokenEstimator::default();
+
+    let mut diag = RenderedPartitionDiagnostics {
+        initial_unit_count: initial_plan.units.len(),
+        ..Default::default()
+    };
+
+    // Derive target byte limit cleanly from real allowance for diagnostics & early splits.
+    let avg_env = estimate_group_prompt_envelope_tokens_for_unit(1, true);
+    let derived_byte_cap = effective_max_diff_bytes_for_rendered_budget(
+        max_request_input_tokens,
+        output_tokens,
+        safety_margin_tokens,
+        avg_env,
+        crate::context::DEFAULT_CHARS_PER_TOKEN,
+    );
+
+    let mut queue: std::collections::VecDeque<(AnalysisUnit, usize)> =
+        initial_plan.units.into_iter().map(|u| (u, 0)).collect();
+    let mut final_units: Vec<AnalysisUnit> = Vec::new();
+    let mut subdivision_decisions = initial_plan.subdivision_decisions;
+    const MAX_SPLIT_DEPTH: usize = 8;
+
+    while let Some((unit, depth)) = queue.pop_front() {
+        let unit_paths: BTreeSet<&RepoPath> = unit.files.iter().map(|f| &f.path).collect();
+        let unit_snap = slice_snapshot(snapshot, &unit_paths);
+        let unit_diff = slice_parsed_diff_for_partition(
+            parsed_diff,
+            &unit_paths,
+            unit.sub_file_partition.as_ref(),
+        );
+        let unit_ast =
+            slice_analysis_for_partition(analysis, &unit_paths, unit.sub_file_partition.as_ref());
+        let env_est = estimate_group_prompt_envelope_tokens_for_unit(
+            unit.files.len(),
+            unit.sub_file_partition.is_some(),
+        );
+        let budget = PreliminaryBudget::new(max_request_input_tokens, max_serialized_bytes)
+            .with_reservations(output_tokens, safety_margin_tokens)
+            .with_prompt_envelope(env_est);
+
+        let check =
+            compile_context_with_default_estimator(&unit_snap, &unit_diff, &unit_ast, &budget)
+                .ok()
+                .map(|pkg| {
+                    let rendered = render_context_package(&pkg, &estimator);
+                    let u_cat = EvidenceCatalog::from_context_package(&pkg);
+                    let f_cat = build_focused_group_catalog(&u_cat);
+                    let (sys, usr) = build_group_analysis_prompt(&unit, &rendered.text, &f_cat);
+                    let est_in = estimator.estimate_text(&sys) + estimator.estimate_text(&usr);
+                    let has_omitted = pkg.evidence_decisions.iter().any(|d| {
+                        d.outcome == DecisionOutcome::Omitted
+                            && d.unit_kind == EvidenceUnitKind::DiffHunk
+                    });
+                    let has_partial = pkg
+                        .selected_files
+                        .iter()
+                        .any(|sf| sf.hunks.iter().any(|h| h.is_partial));
+                    let fits = est_in <= max_request_input_tokens && !has_omitted && !has_partial;
+                    (fits, est_in, has_omitted, has_partial)
+                });
+
+        let (fits, est_in, reason) = match check {
+            Some((true, est_in, _, _)) => (true, est_in, None),
+            Some((false, est_in, om, pa)) => (
+                false,
+                est_in,
+                Some(format!(
+                    "est_in={est_in}/{max_request_input_tokens}, omitted={om}, partial={pa}"
+                )),
+            ),
+            None => (
+                false,
+                max_request_input_tokens.saturating_add(1),
+                Some("compile_context rejected unit budget".to_string()),
+            ),
+        };
+
+        if fits {
+            diag.max_estimated_request_tokens = diag.max_estimated_request_tokens.max(est_in);
+            final_units.push(unit);
+            continue;
+        }
+
+        if depth >= MAX_SPLIT_DEPTH {
+            diag.max_estimated_request_tokens = diag.max_estimated_request_tokens.max(est_in);
+            diag.indivisible_units.push(format!(
+                "{}: max split depth reached ({})",
+                unit.label,
+                reason.unwrap_or_default()
+            ));
+            final_units.push(unit);
+            continue;
+        }
+
+        // Split strategy 1: multi-file unit -> split into halves deterministically.
+        if unit.files.len() > 1 && unit.sub_file_partition.is_none() {
+            let mid = unit.files.len() / 2;
+            let (left_files, right_files) = unit.files.split_at(mid);
+            diag.split_iterations += 1;
+            subdivision_decisions.push(format!(
+                "rendered-fit split multi-file unit '{}' ({}) into 2 smaller units",
+                unit.label,
+                reason.unwrap_or_default()
+            ));
+            let mk_sub = |files: &[AnalysisUnitFile], tag: &str| {
+                let mut ev = AnalysisUnitEvidence::default();
+                for f in files {
+                    ev.total_hunks += f.hunk_count;
+                    ev.total_diff_bytes += f.raw_diff_bytes;
+                    ev.total_symbols += f.changed_symbol_count;
+                }
+                AnalysisUnit {
+                    unit_id: 0,
+                    label: format!("{} [{tag}]", unit.label),
+                    grouping_basis: unit.grouping_basis.clone(),
+                    is_heuristic_grouping: unit.is_heuristic_grouping,
+                    subdivision_reason: Some("rendered_request_fit".to_string()),
+                    files: files.to_vec(),
+                    evidence: ev,
+                    sub_file_partition: None,
+                }
+            };
+            let right = mk_sub(right_files, "fit-2");
+            let left = mk_sub(left_files, "fit-1");
+            queue.push_front((right, depth + 1));
+            queue.push_front((left, depth + 1));
+            continue;
+        }
+
+        // Single-file unit: split by AST/hunk ranges or contiguous line ranges.
+        let Some(uf) = unit.files.first() else {
+            final_units.push(unit);
+            continue;
+        };
+        let Some(fd) = diff_by_path.get(&uf.path).copied() else {
+            final_units.push(unit);
+            continue;
+        };
+        let fa_opt = ast_by_path.get(&uf.path).copied();
+        let blob_oid = fd
+            .change
+            .new_oid
+            .as_ref()
+            .or(fd.change.old_oid.as_ref())
+            .map(|o| o.as_str().to_string());
+        let cpt = crate::context::DEFAULT_CHARS_PER_TOKEN;
+
+        // Case 2a: existing single-hunk partition (or single-hunk file) -> halve/shrink by line range.
+        let target_hunk_opt = if let Some(sp) = &unit.sub_file_partition {
+            if sp.hunk_indices.len() == 1 {
+                Some((sp.hunk_indices[0], sp.line_range))
+            } else {
+                None
+            }
+        } else if fd.hunks.len() == 1 {
+            Some((0, None))
+        } else {
+            None
+        };
+
+        if let Some((hi, cur_range)) = target_hunk_opt
+            && let Some(hunk) = fd.hunks.get(hi)
+        {
+            let (lo, hi_end) = cur_range.unwrap_or((0, hunk.lines.len()));
+            let span = hi_end.saturating_sub(lo);
+            if span <= 2 {
+                diag.max_estimated_request_tokens = diag.max_estimated_request_tokens.max(est_in);
+                diag.indivisible_units.push(format!(
+                    "{} (hunk #{hi} lines {lo}..{hi_end}): indivisible ({})",
+                    uf.path.display_lossy(),
+                    reason.unwrap_or_default()
+                ));
+                final_units.push(unit);
+                continue;
+            }
+            // Compute proportional target bytes from current slice size and shrink strictly.
+            let slice_bytes: usize = hunk.lines[lo..hi_end]
+                .iter()
+                .map(|l| l.bytes.len() + 2)
+                .sum::<usize>()
+                + 64;
+            let prop_bytes = ((slice_bytes as u64).saturating_mul(max_request_input_tokens)
+                / est_in.max(1)) as usize;
+            let shrunk_target = prop_bytes
+                .min((slice_bytes * 65) / 100)
+                .max(1_024)
+                .min(derived_byte_cap.max(2_048));
+            let rel_ranges =
+                split_single_hunk_by_lines_slice(&hunk.lines[lo..hi_end], shrunk_target);
+            let abs_ranges: Vec<(usize, usize, usize)> = if rel_ranges.len() > 1 {
+                rel_ranges
+                    .into_iter()
+                    .map(|(rs, re, b)| (lo + rs, lo + re, b))
+                    .collect()
+            } else {
+                // Force deterministic midpoint split so we guarantee progress on uniform hunks.
+                let mid = lo + span / 2;
+                let lb: usize = hunk.lines[lo..mid]
+                    .iter()
+                    .map(|l| l.bytes.len() + 2)
+                    .sum::<usize>()
+                    + 64;
+                let rb: usize = hunk.lines[mid..hi_end]
+                    .iter()
+                    .map(|l| l.bytes.len() + 2)
+                    .sum::<usize>()
+                    + 64;
+                vec![(lo, mid, lb), (mid, hi_end, rb)]
+            };
+            diag.split_iterations += 1;
+            subdivision_decisions.push(format!(
+                "rendered-fit split '{}' hunk #{hi} lines {lo}..{hi_end} into {} slice(s) ({})",
+                uf.path.display_lossy(),
+                abs_ranges.len(),
+                reason.unwrap_or_default()
+            ));
+            for (ri, (ns, ne, est_b)) in abs_ranges.into_iter().enumerate().rev() {
+                let boundary = format!("h{hi}:{ns}..{ne}");
+                let pid = deterministic_partition_id(
+                    snapshot.fingerprint.as_str(),
+                    &uf.path,
+                    SubFilePartitionStrategy::ContiguousLineRange,
+                    ri,
+                    &boundary,
+                );
+                let sp = SubFilePartition {
+                    partition_id: pid,
+                    snapshot_fingerprint: snapshot.fingerprint.as_str().to_string(),
+                    file_path: uf.path.clone(),
+                    blob_oid: blob_oid.clone(),
+                    strategy: SubFilePartitionStrategy::ContiguousLineRange,
+                    part_index: ri,
+                    part_count: 0,
+                    hunk_indices: vec![hi],
+                    symbol_names: Vec::new(),
+                    line_range: Some((ns, ne)),
+                    estimated_diff_bytes: est_b,
+                    estimated_tokens: (est_b as u64).div_ceil(cpt),
+                    shared_context_note: Some(format!(
+                        "rendered-fit slice of hunk #{hi} lines {ns}..{ne} (parent hunk counted once)"
+                    )),
+                    is_complete: false,
+                };
+                let ev = AnalysisUnitEvidence {
+                    total_hunks: 1,
+                    total_diff_bytes: est_b,
+                    total_symbols: if ri == 0 { uf.changed_symbol_count } else { 0 },
+                    total_imports: if ri == 0 {
+                        fa_opt.map(|a| a.imports.len()).unwrap_or(0)
+                    } else {
+                        0
+                    },
+                    ..Default::default()
+                };
+                queue.push_front((
+                    AnalysisUnit {
+                        unit_id: 0,
+                        label: format!("{} [h#{hi}:{ns}..{ne}]", uf.path.display_lossy()),
+                        grouping_basis: "rendered_fit_line_range".to_string(),
+                        is_heuristic_grouping: false,
+                        subdivision_reason: Some("rendered_request_fit".to_string()),
+                        files: vec![uf.clone()],
+                        evidence: ev,
+                        sub_file_partition: Some(sp),
+                    },
+                    depth + 1,
+                ));
+            }
+            continue;
+        }
+
+        // Case 2b: multi-hunk single file or multi-hunk partition -> halve hunk list cleanly.
+        let hunk_list: Vec<usize> = unit
+            .sub_file_partition
+            .as_ref()
+            .map(|sp| sp.hunk_indices.clone())
+            .unwrap_or_else(|| (0..fd.hunks.len()).collect());
+        if hunk_list.len() > 1 {
+            let mid = hunk_list.len() / 2;
+            let (left_h, right_h) = hunk_list.split_at(mid);
+            diag.split_iterations += 1;
+            subdivision_decisions.push(format!(
+                "rendered-fit split '{}' hunks ({}) into {} + {} hunks",
+                uf.path.display_lossy(),
+                reason.unwrap_or_default(),
+                left_h.len(),
+                right_h.len()
+            ));
+            for (tag, slice_h) in [("h-2", right_h), ("h-1", left_h)] {
+                let est_b: usize = slice_h
+                    .iter()
+                    .filter_map(|&hi| fd.hunks.get(hi))
+                    .map(estimate_hunk_bytes)
+                    .sum();
+                let boundary = format!(
+                    "h:{}..={}",
+                    slice_h.first().copied().unwrap_or(0),
+                    slice_h.last().copied().unwrap_or(0)
+                );
+                let pid = deterministic_partition_id(
+                    snapshot.fingerprint.as_str(),
+                    &uf.path,
+                    SubFilePartitionStrategy::DiffHunkRange,
+                    0,
+                    &boundary,
+                );
+                let sp = SubFilePartition {
+                    partition_id: pid,
+                    snapshot_fingerprint: snapshot.fingerprint.as_str().to_string(),
+                    file_path: uf.path.clone(),
+                    blob_oid: blob_oid.clone(),
+                    strategy: SubFilePartitionStrategy::DiffHunkRange,
+                    part_index: 0,
+                    part_count: 0,
+                    hunk_indices: slice_h.to_vec(),
+                    symbol_names: Vec::new(),
+                    line_range: None,
+                    estimated_diff_bytes: est_b,
+                    estimated_tokens: (est_b as u64).div_ceil(cpt),
+                    shared_context_note: Some(format!(
+                        "rendered-fit hunk range {boundary} ({tag})"
+                    )),
+                    is_complete: false,
+                };
+                let ev = AnalysisUnitEvidence {
+                    total_hunks: slice_h.len(),
+                    total_diff_bytes: est_b,
+                    total_symbols: uf.changed_symbol_count,
+                    total_imports: fa_opt.map(|a| a.imports.len()).unwrap_or(0),
+                    ..Default::default()
+                };
+                queue.push_front((
+                    AnalysisUnit {
+                        unit_id: 0,
+                        label: format!("{} [{boundary}]", uf.path.display_lossy()),
+                        grouping_basis: "rendered_fit_hunk_range".to_string(),
+                        is_heuristic_grouping: false,
+                        subdivision_reason: Some("rendered_request_fit".to_string()),
+                        files: vec![uf.clone()],
+                        evidence: ev,
+                        sub_file_partition: Some(sp),
+                    },
+                    depth + 1,
+                ));
+            }
+            continue;
+        }
+
+        diag.max_estimated_request_tokens = diag.max_estimated_request_tokens.max(est_in);
+        diag.indivisible_units.push(format!(
+            "{}: indivisible oversized content ({})",
+            unit.label,
+            reason.unwrap_or_default()
+        ));
+        final_units.push(unit);
+    }
+
+    // Re-index unit IDs and per-file partition indices deterministically.
+    let mut file_part_totals: BTreeMap<RepoPath, usize> = BTreeMap::new();
+    for u in &final_units {
+        if let Some(sp) = &u.sub_file_partition {
+            *file_part_totals.entry(sp.file_path.clone()).or_insert(0) += 1;
+        }
+    }
+    let mut file_part_seen: BTreeMap<RepoPath, usize> = BTreeMap::new();
+    for (uid, u) in final_units.iter_mut().enumerate() {
+        u.unit_id = uid;
+        if let Some(sp) = u.sub_file_partition.as_mut() {
+            let total = file_part_totals[&sp.file_path];
+            let idx = *file_part_seen.get(&sp.file_path).unwrap_or(&0);
+            file_part_seen.insert(sp.file_path.clone(), idx + 1);
+            sp.part_index = idx;
+            sp.part_count = total;
+            sp.is_complete = !diag
+                .indivisible_units
+                .iter()
+                .any(|m| m.starts_with(&sp.file_path.display_lossy()));
+        }
+    }
+
+    let refined = AnalysisUnitPlan {
+        snapshot_fingerprint: initial_plan.snapshot_fingerprint,
+        total_staged_files: initial_plan.total_staged_files,
+        units: final_units,
+        cross_unit_relationships: initial_plan.cross_unit_relationships,
+        subdivision_decisions,
+        max_files_per_unit: initial_plan.max_files_per_unit,
+        max_diff_bytes_per_unit: derived_byte_cap,
+    };
+    diag.final_unit_count = refined.units.len();
+    let (tot_cl, asgn_cl, dup_cl, gap_cl) = audit_changed_line_assignments(parsed_diff, &refined);
+    diag.total_changed_lines = tot_cl;
+    diag.assigned_changed_lines = asgn_cl;
+    diag.duplicate_changed_line_assignments = dup_cl;
+    diag.changed_line_gap_count = gap_cl;
+    (refined, diag)
+}
+
+/// Split one oversized diff hunk deterministically into contiguous `(start, end, bytes)` line slices
+/// covering `0..hunk.lines.len()` with zero gaps and zero duplicate changed lines.
+///
+/// Prefers blank/declaration boundaries when at least half of `target_bytes` is filled;
+/// falls back to exact line boundaries when no syntactic boundary is available.
+fn split_single_hunk_by_lines(
+    hunk: &crate::diff::DiffHunk,
+    target_bytes: usize,
+) -> Vec<(usize, usize, usize)> {
+    split_single_hunk_by_lines_slice(&hunk.lines, target_bytes)
+}
+
+fn split_single_hunk_by_lines_slice(
+    lines: &[crate::diff::DiffLine],
+    target_bytes: usize,
+) -> Vec<(usize, usize, usize)> {
+    if lines.len() <= 2 {
+        let b: usize = lines.iter().map(|l| l.bytes.len() + 2).sum::<usize>() + 64;
+        return vec![(0, lines.len(), b)];
+    }
+    let target_b = target_bytes.max(1_024);
+    let mut ranges: Vec<(usize, usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    let mut cur_b = 64usize;
+    let mut last_good_break: Option<usize> = None;
+
+    for (i, line) in lines.iter().enumerate() {
+        let lb = line.bytes.len() + 2;
+        let trimmed = String::from_utf8_lossy(&line.bytes);
+        let t = trimmed.trim();
+        let is_break = t.is_empty()
+            || t.starts_with("fn ")
+            || t.starts_with("pub fn ")
+            || t.starts_with("pub(crate) fn ")
+            || t.starts_with("pub(super) fn ")
+            || t.starts_with("pub async fn ")
+            || t.starts_with("async fn ")
+            || t.starts_with("#[test]")
+            || t.starts_with("#[tokio::test]")
+            || t.starts_with("def ")
+            || t.starts_with("async def ")
+            || t.starts_with("class ")
+            || t.starts_with("function ")
+            || t.starts_with("export function ")
+            || t.starts_with("export class ")
+            || t.starts_with("impl ")
+            || t.starts_with("pub struct ")
+            || t.starts_with("struct ")
+            || t.starts_with("pub enum ")
+            || t.starts_with("enum ");
+        if i > start && is_break && cur_b >= target_b / 2 {
+            last_good_break = Some(i);
+        }
+        if i > start && cur_b + lb > target_b {
+            let split_at = last_good_break.filter(|&b| b > start).unwrap_or(i);
+            let slice_b: usize = lines[start..split_at]
+                .iter()
+                .map(|l| l.bytes.len() + 2)
+                .sum::<usize>()
+                + 64;
+            ranges.push((start, split_at, slice_b));
+            start = split_at;
+            cur_b = 64
+                + lines[start..=i]
+                    .iter()
+                    .map(|l| l.bytes.len() + 2)
+                    .sum::<usize>();
+            last_good_break = None;
+        } else {
+            cur_b += lb;
+        }
+    }
+    if start < lines.len() {
+        let slice_b: usize = lines[start..]
+            .iter()
+            .map(|l| l.bytes.len() + 2)
+            .sum::<usize>()
+            + 64;
+        ranges.push((start, lines.len(), slice_b));
+    }
+    ranges
+}
+
+/// Deterministic BLAKE3 fingerprint over the exact partitioning structure (unit IDs, files,
+/// partition IDs, hunk indices, and line ranges) so checkpoints invalidate safely when
+/// partitioning changes even for the same Git snapshot.
+pub fn compute_unit_plan_fingerprint(plan: &AnalysisUnitPlan) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(plan.snapshot_fingerprint.as_str().as_bytes());
+    hasher.update(format!("\0plan_v3:{}\0", plan.max_diff_bytes_per_unit).as_bytes());
+    for u in &plan.units {
+        hasher.update(format!("u:{}:", u.unit_id).as_bytes());
+        for f in &u.files {
+            hasher.update(f.path.as_bytes());
+            hasher.update(b",");
+        }
+        if let Some(sp) = &u.sub_file_partition {
+            hasher.update(
+                format!(
+                    "|p:{}:{:?}:{:?}:{:?}",
+                    sp.partition_id, sp.strategy, sp.hunk_indices, sp.line_range
+                )
+                .as_bytes(),
+            );
+        }
+        hasher.update(b"\n");
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
 fn deterministic_partition_id(
     snapshot_fp: &str,
     path: &RepoPath,
@@ -1104,63 +1871,7 @@ pub fn partition_oversized_file(
 
     // Case 3: Single giant hunk exceeding `max_bytes` -> ContiguousLineRange split.
     if fd.hunks.len() == 1 {
-        let hunk = &fd.hunks[0];
-        let lines = &hunk.lines;
-        if lines.len() <= 2 {
-            return Vec::new();
-        }
-        let target_b = max_bytes.max(4_096);
-        let mut ranges: Vec<(usize, usize, usize)> = Vec::new();
-        let mut start = 0usize;
-        let mut cur_b = 64usize;
-        let mut last_good_break: Option<usize> = None;
-
-        for (i, line) in lines.iter().enumerate() {
-            let lb = line.bytes.len() + 2;
-            let trimmed = String::from_utf8_lossy(&line.bytes);
-            let t = trimmed.trim();
-            let is_break = t.is_empty()
-                || t.starts_with("fn ")
-                || t.starts_with("pub fn ")
-                || t.starts_with("pub async fn ")
-                || t.starts_with("async fn ")
-                || t.starts_with("#[test]")
-                || t.starts_with("def ")
-                || t.starts_with("class ")
-                || t.starts_with("function ")
-                || t.starts_with("impl ")
-                || t.starts_with("pub struct ")
-                || t.starts_with("pub enum ");
-            if i > start && is_break && cur_b >= target_b / 2 {
-                last_good_break = Some(i);
-            }
-            if i > start && cur_b + lb > target_b {
-                let split_at = last_good_break.filter(|&b| b > start).unwrap_or(i);
-                let slice_b: usize = lines[start..split_at]
-                    .iter()
-                    .map(|l| l.bytes.len() + 2)
-                    .sum::<usize>()
-                    + 64;
-                ranges.push((start, split_at, slice_b));
-                start = split_at;
-                cur_b = 64
-                    + lines[start..=i]
-                        .iter()
-                        .map(|l| l.bytes.len() + 2)
-                        .sum::<usize>();
-                last_good_break = None;
-            } else {
-                cur_b += lb;
-            }
-        }
-        if start < lines.len() {
-            let slice_b: usize = lines[start..]
-                .iter()
-                .map(|l| l.bytes.len() + 2)
-                .sum::<usize>()
-                + 64;
-            ranges.push((start, lines.len(), slice_b));
-        }
+        let ranges = split_single_hunk_by_lines(&fd.hunks[0], max_bytes);
         if ranges.len() <= 1 {
             return Vec::new();
         }
@@ -1241,51 +1952,96 @@ pub fn partition_oversized_file(
         groups.push((vec![hi], syms, hb));
     }
 
-    if groups.len() <= 1 {
+    // Expand any oversized single hunk inside multi-hunk files using bounded line slices
+    // so giant added/modified hunks (e.g., 50-120 KB test/module hunks) never suffer silent truncation.
+    let mut expanded: Vec<SubFilePartition> = Vec::new();
+    for (hunk_indices, sym_set, est_b) in groups {
+        if hunk_indices.len() == 1 && est_b > max_bytes {
+            let hi = hunk_indices[0];
+            let ranges = split_single_hunk_by_lines(&fd.hunks[hi], max_bytes);
+            if ranges.len() > 1 {
+                let sym_vec: Vec<String> = sym_set.into_iter().collect();
+                let r_count = ranges.len();
+                for (ri, (s, e, slice_b)) in ranges.into_iter().enumerate() {
+                    let part_index = expanded.len();
+                    let boundary = format!("h{hi}:{s}..{e}");
+                    let pid = deterministic_partition_id(
+                        snapshot_fp,
+                        &fd.change.path,
+                        SubFilePartitionStrategy::ContiguousLineRange,
+                        part_index,
+                        &boundary,
+                    );
+                    let shared_note = Some(format!(
+                        "slice {}/{r_count} of hunk #{hi} lines {s}..{e} (parent hunk counted once)",
+                        ri + 1
+                    ));
+                    expanded.push(SubFilePartition {
+                        partition_id: pid,
+                        snapshot_fingerprint: snapshot_fp.to_string(),
+                        file_path: fd.change.path.clone(),
+                        blob_oid: blob_oid.clone(),
+                        strategy: SubFilePartitionStrategy::ContiguousLineRange,
+                        part_index,
+                        part_count: 0, // filled below
+                        hunk_indices: vec![hi],
+                        symbol_names: if ri == 0 { sym_vec.clone() } else { Vec::new() },
+                        line_range: Some((s, e)),
+                        estimated_diff_bytes: slice_b,
+                        estimated_tokens: (slice_b as u64).div_ceil(cpt),
+                        shared_context_note: shared_note,
+                        is_complete: slice_b <= max_bytes,
+                    });
+                }
+                continue;
+            }
+        }
+        let part_index = expanded.len();
+        let boundary = format!(
+            "h:{}..={}",
+            hunk_indices.first().copied().unwrap_or(0),
+            hunk_indices.last().copied().unwrap_or(0)
+        );
+        let pid = deterministic_partition_id(
+            snapshot_fp,
+            &fd.change.path,
+            strategy,
+            part_index,
+            &boundary,
+        );
+        let symbol_names: Vec<String> = sym_set.into_iter().collect();
+        let shared_note = if fa.is_some_and(|a| !a.imports.is_empty()) {
+            Some(
+                "file imports/signature context shared across partitions (not re-counted)"
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        expanded.push(SubFilePartition {
+            partition_id: pid,
+            snapshot_fingerprint: snapshot_fp.to_string(),
+            file_path: fd.change.path.clone(),
+            blob_oid: blob_oid.clone(),
+            strategy,
+            part_index,
+            part_count: 0, // filled below
+            hunk_indices,
+            symbol_names,
+            line_range: None,
+            estimated_diff_bytes: est_b,
+            estimated_tokens: (est_b as u64).div_ceil(cpt),
+            shared_context_note: shared_note,
+            is_complete: est_b <= max_bytes,
+        });
+    }
+    if expanded.len() <= 1 {
         return Vec::new();
     }
-    let part_count = groups.len();
-    groups
-        .into_iter()
-        .enumerate()
-        .map(|(part_index, (hunk_indices, sym_set, est_b))| {
-            let boundary = format!(
-                "h:{}..={}",
-                hunk_indices.first().copied().unwrap_or(0),
-                hunk_indices.last().copied().unwrap_or(0)
-            );
-            let pid = deterministic_partition_id(
-                snapshot_fp,
-                &fd.change.path,
-                strategy,
-                part_index,
-                &boundary,
-            );
-            let symbol_names: Vec<String> = sym_set.into_iter().collect();
-            let shared_note = if fa.is_some_and(|a| !a.imports.is_empty()) {
-                Some(
-                    "file imports/signature context shared across partitions (not re-counted)"
-                        .to_string(),
-                )
-            } else {
-                None
-            };
-            SubFilePartition {
-                partition_id: pid,
-                snapshot_fingerprint: snapshot_fp.to_string(),
-                file_path: fd.change.path.clone(),
-                blob_oid: blob_oid.clone(),
-                strategy,
-                part_index,
-                part_count,
-                hunk_indices,
-                symbol_names,
-                line_range: None,
-                estimated_diff_bytes: est_b,
-                estimated_tokens: (est_b as u64).div_ceil(cpt),
-                shared_context_note: shared_note,
-                is_complete: est_b <= max_bytes,
-            }
-        })
-        .collect()
+    let part_count = expanded.len();
+    for (i, sp) in expanded.iter_mut().enumerate() {
+        sp.part_index = i;
+        sp.part_count = part_count;
+    }
+    expanded
 }

@@ -8,7 +8,7 @@ use crate::git::{RepositorySnapshot, StagedFileManifest};
 use crate::hierarchical::model::{AnalysisUnit, AnalysisUnitPlan, ChangeGroupSummary};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) fn slice_snapshot(
+pub(crate) fn slice_snapshot(
     full: &RepositorySnapshot,
     keep: &BTreeSet<&crate::git::RepoPath>,
 ) -> RepositorySnapshot {
@@ -35,7 +35,7 @@ pub(super) fn slice_snapshot(
     }
 }
 
-pub(super) fn slice_parsed_diff_for_partition(
+pub(crate) fn slice_parsed_diff_for_partition(
     full: &crate::diff::ParsedStagedDiff,
     keep: &BTreeSet<&crate::git::RepoPath>,
     partition: Option<&crate::hierarchical::model::SubFilePartition>,
@@ -51,9 +51,10 @@ pub(super) fn slice_parsed_diff_for_partition(
             && sp.file_path == f.change.path
         {
             if let Some((s, e)) = sp.line_range
-                && f.hunks.len() == 1
+                && let Some(&target_hi) = sp.hunk_indices.first()
+                && let Some(orig_hunk) = f.hunks.get(target_hi)
             {
-                let mut h = f.hunks[0].clone();
+                let mut h = orig_hunk.clone();
                 let lo = s.min(h.lines.len());
                 let hi = e.min(h.lines.len()).max(lo);
                 h.lines = h.lines[lo..hi].to_vec();
@@ -90,7 +91,7 @@ pub(super) fn slice_parsed_diff_for_partition(
     }
 }
 
-pub(super) fn slice_analysis_for_partition(
+pub(crate) fn slice_analysis_for_partition(
     full: &crate::analysis::StructuralAnalysis,
     keep: &BTreeSet<&crate::git::RepoPath>,
     partition: Option<&crate::hierarchical::model::SubFilePartition>,
@@ -110,7 +111,7 @@ pub(super) fn slice_analysis_for_partition(
                 // without adding new evidence.
                 fc.imports.clear();
             }
-            if sp.line_range.is_none() {
+            if sp.line_range.is_none() || sp.part_index == 0 {
                 // Remap original hunk indices to local sliced indices while keeping imports on part 0.
                 let remap: BTreeMap<usize, usize> = sp
                     .hunk_indices
@@ -129,9 +130,9 @@ pub(super) fn slice_analysis_for_partition(
                         })
                     })
                     .collect();
-            } else if sp.part_index > 0 {
-                // For `ContiguousLineRange` splits of one giant hunk, file-level symbol
-                // associations are already attached to partition 0; do not repeat them on every slice.
+            } else {
+                // For continuation `ContiguousLineRange` slices, file-level symbol associations
+                // are already attached to partition 0; do not repeat them on every slice.
                 fc.hunk_associations.clear();
             }
         }

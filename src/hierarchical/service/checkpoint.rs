@@ -17,7 +17,7 @@ use crate::supervisor::{
 use std::collections::BTreeMap;
 use std::time::SystemTime;
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(super) fn validate_and_load_checkpoint(
     store_opt: Option<&CheckpointStore>,
     repo_fp: &str,
@@ -25,6 +25,7 @@ pub(super) fn validate_and_load_checkpoint(
     req: &HierarchicalAnalysisRequest,
     unit_plan: &AnalysisUnitPlan,
     resume_strict: bool,
+    approval: Option<&crate::policy::WorkloadApproval>,
     now: SystemTime,
 ) -> Result<
     LoadedCheckpoint,
@@ -65,7 +66,12 @@ pub(super) fn validate_and_load_checkpoint(
                     ));
                 }
                 return Ok(LoadedCheckpoint::empty(Some(init_checkpoint_record(
-                    repo_fp, snap_fp, req, unit_plan, now,
+                    repo_fp,
+                    snap_fp,
+                    req,
+                    unit_plan,
+                    approval.map(|a| a.envelope.clone()),
+                    now,
                 ))));
             }
             if existing.snapshot_fingerprint != snap_fp {
@@ -80,7 +86,12 @@ pub(super) fn validate_and_load_checkpoint(
                     ));
                 }
                 return Ok(LoadedCheckpoint::empty(Some(init_checkpoint_record(
-                    repo_fp, snap_fp, req, unit_plan, now,
+                    repo_fp,
+                    snap_fp,
+                    req,
+                    unit_plan,
+                    approval.map(|a| a.envelope.clone()),
+                    now,
                 ))));
             }
             if existing.resource_profile != req.limits.profile {
@@ -97,7 +108,12 @@ pub(super) fn validate_and_load_checkpoint(
                     ));
                 }
                 return Ok(LoadedCheckpoint::empty(Some(init_checkpoint_record(
-                    repo_fp, snap_fp, req, unit_plan, now,
+                    repo_fp,
+                    snap_fp,
+                    req,
+                    unit_plan,
+                    approval.map(|a| a.envelope.clone()),
+                    now,
                 ))));
             }
             if let Some(mismatched) = existing
@@ -118,7 +134,12 @@ pub(super) fn validate_and_load_checkpoint(
                     ));
                 }
                 return Ok(LoadedCheckpoint::empty(Some(init_checkpoint_record(
-                    repo_fp, snap_fp, req, unit_plan, now,
+                    repo_fp,
+                    snap_fp,
+                    req,
+                    unit_plan,
+                    approval.map(|a| a.envelope.clone()),
+                    now,
                 ))));
             }
             if !existing.is_resumable() {
@@ -135,7 +156,35 @@ pub(super) fn validate_and_load_checkpoint(
                     ));
                 }
                 return Ok(LoadedCheckpoint::empty(Some(init_checkpoint_record(
-                    repo_fp, snap_fp, req, unit_plan, now,
+                    repo_fp,
+                    snap_fp,
+                    req,
+                    unit_plan,
+                    approval.map(|a| a.envelope.clone()),
+                    now,
+                ))));
+            }
+            let current_plan_fp =
+                crate::hierarchical::partition::compute_unit_plan_fingerprint(unit_plan);
+            if let Some(saved_fp) = &existing.execution_metadata.unit_plan_fingerprint
+                && saved_fp != &current_plan_fp
+            {
+                if resume_strict {
+                    return Err((
+                        OperationState::Failed,
+                        ExecutionFailureKind::CheckpointError,
+                        InterruptionClassification::ExternalInterruption,
+                        "checkpoint unit partition plan changed — start a fresh operation to avoid stale partial coverage (old checkpoint preserved untouched)".to_string(),
+                        true,
+                    ));
+                }
+                return Ok(LoadedCheckpoint::empty(Some(init_checkpoint_record(
+                    repo_fp,
+                    snap_fp,
+                    req,
+                    unit_plan,
+                    approval.map(|a| a.envelope.clone()),
+                    now,
                 ))));
             }
             let expected_stages = unit_plan.units.len() + 1;
@@ -153,7 +202,12 @@ pub(super) fn validate_and_load_checkpoint(
                     ));
                 }
                 return Ok(LoadedCheckpoint::empty(Some(init_checkpoint_record(
-                    repo_fp, snap_fp, req, unit_plan, now,
+                    repo_fp,
+                    snap_fp,
+                    req,
+                    unit_plan,
+                    approval.map(|a| a.envelope.clone()),
+                    now,
                 ))));
             }
 
@@ -201,6 +255,75 @@ pub(super) fn validate_and_load_checkpoint(
             }
 
             let meta = &existing.execution_metadata;
+            let requested_env = req
+                .limits
+                .to_resolved_workload()
+                .to_envelope(&req.model_id, snap_fp);
+            // Enforce workload envelope continuity on resume:
+            // - Switching from Standard -> Extended/Custom requires fresh explicit approval.
+            // - Raising ANY approved limit requires fresh explicit approval.
+            let saved_mode = meta.workload_mode.as_deref().unwrap_or("standard");
+            let persisted_env = meta.approved_envelope.clone();
+            if resume_strict
+                && let Some(saved_env) = &persisted_env
+                && saved_env.mode != requested_env.mode
+                && !req.limits.workload_mode.requires_explicit_approval()
+            {
+                return Err((
+                    OperationState::Failed,
+                    ExecutionFailureKind::PolicyRejected,
+                    InterruptionClassification::PermanentPolicyLimit,
+                    format!(
+                        "checkpoint uses {:?} workload mode (in<={}, out<={}, dur<={}s, units<={}, batches<={}), not {:?}; pass matching `--workload {}` flags to resume (checkpoint preserved untouched)",
+                        saved_env.mode,
+                        saved_env.max_input_tokens,
+                        saved_env.max_output_tokens,
+                        saved_env.max_duration_secs,
+                        saved_env.max_analysis_units,
+                        saved_env.max_batches,
+                        requested_env.mode,
+                        saved_env.mode.as_str(),
+                    ),
+                    true,
+                ));
+            }
+            if resume_strict && req.limits.workload_mode.requires_explicit_approval() {
+                let needs_fresh_approval = match &persisted_env {
+                    Some(saved_env) => {
+                        saved_env.mode != requested_env.mode
+                            || requested_env.exceeds_ceiling_of(saved_env)
+                    }
+                    None => true,
+                };
+                if needs_fresh_approval {
+                    match approval {
+                        Some(appr) => {
+                            if let Err(err) = appr.verify_for(&requested_env) {
+                                return Err((
+                                    OperationState::Failed,
+                                    ExecutionFailureKind::PolicyRejected,
+                                    InterruptionClassification::PermanentPolicyLimit,
+                                    format!("{err} (checkpoint preserved untouched)"),
+                                    true,
+                                ));
+                            }
+                        }
+                        None => {
+                            return Err((
+                                OperationState::Failed,
+                                ExecutionFailureKind::PolicyRejected,
+                                InterruptionClassification::PermanentPolicyLimit,
+                                format!(
+                                    "resuming with {:?} workload mode or expanded budget requires explicit re-approval (saved_mode={saved_mode}; checkpoint preserved untouched)",
+                                    req.limits.workload_mode
+                                ),
+                                true,
+                            ));
+                        }
+                    }
+                }
+            }
+
             let mut warnings = Vec::new();
             let total_in = if meta.cumulative_input_tokens > 0 {
                 meta.cumulative_input_tokens.max(summed_in)
@@ -223,6 +346,11 @@ pub(super) fn validate_and_load_checkpoint(
                 .max(completed_summaries.len());
             let cumulative_elapsed_ms = meta.cumulative_elapsed_ms;
 
+            let completed_synthesis_slots = meta.completed_synthesis_slots.clone();
+            let completed_synthesis_by_slot_id = meta.completed_synthesis_by_slot_id.clone();
+            let completed_stage_b_header = meta.completed_stage_b_header.clone();
+            let completed_corrected_slots = meta.completed_corrected_slots.clone();
+            let attempted_correction_slot_ids = meta.attempted_correction_slot_ids.clone();
             Ok(LoadedCheckpoint {
                 record: Some(existing),
                 completed_summaries,
@@ -231,6 +359,12 @@ pub(super) fn validate_and_load_checkpoint(
                 total_out_tokens: total_out,
                 requests_executed,
                 cumulative_elapsed_ms,
+                approved_envelope: approval.map(|a| a.envelope.clone()).or(persisted_env),
+                completed_synthesis_slots,
+                completed_synthesis_by_slot_id,
+                completed_stage_b_header,
+                completed_corrected_slots,
+                attempted_correction_slot_ids,
                 warnings,
             })
         }
@@ -253,7 +387,12 @@ pub(super) fn validate_and_load_checkpoint(
                 ));
             }
             Ok(LoadedCheckpoint::empty(Some(init_checkpoint_record(
-                repo_fp, snap_fp, req, unit_plan, now,
+                repo_fp,
+                snap_fp,
+                req,
+                unit_plan,
+                approval.map(|a| a.envelope.clone()),
+                now,
             ))))
         }
     }
@@ -303,6 +442,17 @@ pub(super) fn persist_checkpoint(
         is_temporary_pause,
         interruption_kind: interruption_kind.map(ToString::to_string),
         interruption_reason: interruption_reason.map(ToString::to_string),
+        workload_mode: cp.execution_metadata.workload_mode.clone(),
+        approved_envelope: cp.execution_metadata.approved_envelope.clone(),
+        unit_plan_fingerprint: cp.execution_metadata.unit_plan_fingerprint.clone(),
+        completed_synthesis_slots: cp.execution_metadata.completed_synthesis_slots.clone(),
+        completed_synthesis_by_slot_id: cp
+            .execution_metadata
+            .completed_synthesis_by_slot_id
+            .clone(),
+        completed_stage_b_header: cp.execution_metadata.completed_stage_b_header.clone(),
+        completed_corrected_slots: cp.execution_metadata.completed_corrected_slots.clone(),
+        attempted_correction_slot_ids: cp.execution_metadata.attempted_correction_slot_ids.clone(),
     };
     cp.completed_stages = completed
         .values()
@@ -350,11 +500,20 @@ pub(super) struct LoadedCheckpoint {
     pub(super) total_out_tokens: u64,
     pub(super) requests_executed: usize,
     pub(super) cumulative_elapsed_ms: u64,
+    pub(super) approved_envelope: Option<crate::policy::WorkloadEnvelope>,
+    pub(super) completed_synthesis_slots: BTreeMap<usize, String>,
+    pub(super) completed_synthesis_by_slot_id: BTreeMap<String, String>,
+    pub(super) completed_stage_b_header: Option<String>,
+    pub(super) completed_corrected_slots: BTreeMap<String, String>,
+    pub(super) attempted_correction_slot_ids: std::collections::BTreeSet<String>,
     pub(super) warnings: Vec<String>,
 }
 
 impl LoadedCheckpoint {
     fn empty(record: Option<CheckpointRecord>) -> Self {
+        let approved_envelope = record
+            .as_ref()
+            .and_then(|r| r.execution_metadata.approved_envelope.clone());
         Self {
             record,
             completed_summaries: BTreeMap::new(),
@@ -363,6 +522,12 @@ impl LoadedCheckpoint {
             total_out_tokens: 0,
             requests_executed: 0,
             cumulative_elapsed_ms: 0,
+            approved_envelope,
+            completed_synthesis_slots: BTreeMap::new(),
+            completed_synthesis_by_slot_id: BTreeMap::new(),
+            completed_stage_b_header: None,
+            completed_corrected_slots: BTreeMap::new(),
+            attempted_correction_slot_ids: std::collections::BTreeSet::new(),
             warnings: Vec::new(),
         }
     }
@@ -373,6 +538,7 @@ pub(super) fn init_checkpoint_record(
     snap_fp: &str,
     req: &HierarchicalAnalysisRequest,
     unit_plan: &AnalysisUnitPlan,
+    approved_envelope: Option<crate::policy::WorkloadEnvelope>,
     now: SystemTime,
 ) -> CheckpointRecord {
     let ts = system_time_to_epoch_ms(now);
@@ -416,6 +582,11 @@ pub(super) fn init_checkpoint_record(
         status: CheckpointStatus::Active,
         execution_metadata: CheckpointExecutionMetadata {
             strategy_label: Some("HierarchicalSequential".to_string()),
+            workload_mode: Some(req.limits.workload_mode.as_str().to_string()),
+            approved_envelope,
+            unit_plan_fingerprint: Some(
+                crate::hierarchical::partition::compute_unit_plan_fingerprint(unit_plan),
+            ),
             ..Default::default()
         },
     }

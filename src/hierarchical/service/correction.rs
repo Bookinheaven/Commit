@@ -431,6 +431,7 @@ pub fn build_slot_correction_schema(affected_indices: &[usize]) -> Value {
     })
 }
 
+#[allow(dead_code)]
 pub(super) fn build_slot_correction_prompt(
     plan: &SynthesisPlan,
     mismatches: &[CrossSlotMismatch],
@@ -509,6 +510,144 @@ pub fn parse_slot_correction_fixes(
             .ok_or_else(|| format!("empty fix text for slot_index {idx}"))?
             .to_string();
         out.push((idx, text));
+    }
+    Ok(out)
+}
+
+/// Build strict JSON Schema for ONE bounded slot-ID-keyed correction chunk.
+pub fn build_slot_id_correction_schema(expected_slot_ids: &[String]) -> Value {
+    let n = expected_slot_ids.len();
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "results": {
+                "type": "array",
+                "minItems": n,
+                "maxItems": n,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "slot_id": {
+                            "type": "string",
+                            "enum": expected_slot_ids,
+                            "description": "Exact stable slot_id requiring correction"
+                        },
+                        "bullet": {
+                            "type": "string",
+                            "description": "Corrected concrete bullet grounded strictly in this slot (<= 11 words, no leading '- ')"
+                        }
+                    },
+                    "required": ["slot_id", "bullet"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "required": ["results"],
+        "additionalProperties": false
+    })
+}
+
+/// Build prompt for ONE bounded slot-ID-keyed correction chunk containing only
+/// the target slot evidence, previous bullet, and specific mismatch reason.
+pub(super) fn build_slot_id_correction_prompt(
+    plan: &SynthesisPlan,
+    chunk: &[CrossSlotMismatch],
+    original: &SynthesisOutput,
+) -> (String, String) {
+    let ids: Vec<String> = chunk
+        .iter()
+        .filter_map(|m| plan.slots.get(m.slot_index))
+        .map(crate::hierarchical::model::SynthesisSlot::effective_slot_id)
+        .collect();
+    let system = [
+        "Fix ONLY the misaligned commit-message bullets listed below.".to_string(),
+        format!(
+            "Return JSON ONLY: {{\"results\": [{{\"slot_id\": \"<exact id>\", \"bullet\": \"...\"}}, ...]}} with EXACTLY {} entries.",
+            ids.len()
+        ),
+        "Copy each `slot_id` EXACTLY. Never invent, duplicate, or omit any `slot_id`.".to_string(),
+        "Each `bullet` MUST describe ONLY its matching slot using that slot's own Topic/Anchors/Details. NEVER borrow identifiers from another slot.".to_string(),
+    ]
+    .join("\n");
+
+    let mut user = String::new();
+    let _ = writeln!(user, "correction_slot_count: {}", ids.len());
+    let _ = writeln!(user, "required_slot_ids: {}", ids.join(", "));
+    let _ = writeln!(user);
+    for m in chunk {
+        let Some(slot) = plan.slots.get(m.slot_index) else {
+            continue;
+        };
+        let sid = slot.effective_slot_id();
+        let prev = original
+            .implementation_bullets
+            .get(m.slot_index)
+            .map(|b| b.text.as_str())
+            .unwrap_or("");
+        let _ = writeln!(
+            user,
+            "[SLOT_ID: {sid}] error: bullet '{prev}' wrongly used '{}' from another slot",
+            m.foreign_anchor
+        );
+        user.push_str(&format_isolated_slot_block(slot));
+        user.push('\n');
+    }
+    (system, user)
+}
+
+/// Strictly parse a bounded slot-ID-keyed correction response enforcing exact set equality.
+pub fn parse_slot_id_correction_results(
+    raw: &str,
+    expected_slot_ids: &[String],
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let trimmed = super::helpers::strip_json_fence(raw.trim());
+    let val: Value =
+        serde_json::from_str(trimmed).map_err(|e| format!("malformed correction JSON: {e}"))?;
+    let arr = val
+        .get("results")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "missing 'results' array in correction response".to_string())?;
+    let expected: BTreeSet<&str> = expected_slot_ids.iter().map(String::as_str).collect();
+    let mut out = std::collections::BTreeMap::new();
+    for (i, item) in arr.iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("correction results[{i}] must be an object"))?;
+        let sid = obj
+            .get("slot_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("missing 'slot_id' at correction results[{i}]"))?;
+        if !expected.contains(sid) {
+            return Err(format!("unknown slot_id '{sid}' in correction response"));
+        }
+        if out.contains_key(sid) {
+            return Err(format!("duplicate slot_id '{sid}' in correction response"));
+        }
+        let bullet = obj
+            .get("bullet")
+            .and_then(Value::as_str)
+            .map(|s| {
+                s.trim()
+                    .trim_start_matches("- ")
+                    .trim_start_matches("* ")
+                    .trim()
+            })
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("empty bullet for slot_id '{sid}' in correction response"))?;
+        out.insert(sid.to_string(), bullet.to_string());
+    }
+    let missing: Vec<&str> = expected_slot_ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !out.contains_key(*id))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "missing slot_id(s) in correction response: {}",
+            missing.join(", ")
+        ));
     }
     Ok(out)
 }

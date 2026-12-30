@@ -6,9 +6,19 @@
 //! remains centralized in `crate::generation::validator`.
 
 mod legacy;
+mod multistage;
 mod prompt;
 
 pub use legacy::{build_synthesis_schema, parse_and_validate_synthesis};
+pub use multistage::{
+    MAX_SLOTS_PER_SYNTHESIS_GROUP, SMALL_MODEL_SYNTHESIS_CHUNK_SIZE, approx_model_billions,
+    assemble_multistage_synthesis_output, build_group_synthesis_schema,
+    parse_group_synthesis_results, select_synthesis_chunk_size,
+};
+pub(super) use multistage::{
+    build_final_header_synthesis_prompt, build_final_header_synthesis_schema,
+    build_group_synthesis_prompt,
+};
 pub(super) use prompt::{
     build_manifest_validation_package, build_synthesis_prompt_for_plan, format_isolated_slot_block,
     is_primary_slot_topic,

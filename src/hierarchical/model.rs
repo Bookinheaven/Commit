@@ -4,7 +4,10 @@
 use crate::analysis::{EvidenceCategory, Language, ParserStatus, RelationshipReason};
 use crate::generation::{CommitMessageFooter, GenerationResult};
 use crate::git::{FileStatus, RepoPath, SnapshotFingerprint, StagedObjectType};
-use crate::policy::{ResourcePressureLevel, ResourceProfile};
+use crate::policy::{
+    ResolvedWorkloadLimits, ResourcePressureLevel, ResourceProfile, WorkloadApprovalPreview,
+    WorkloadMode, WorkloadSafetyCeilings,
+};
 use crate::supervisor::{ExecutionFailureKind, OperationState};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -227,6 +230,22 @@ pub struct AnalysisCoverageReport {
     pub pending_batches: usize,
     #[serde(default)]
     pub pending_synthesis: bool,
+    #[serde(default)]
+    pub total_changed_lines: usize,
+    #[serde(default)]
+    pub assigned_changed_lines: usize,
+    #[serde(default)]
+    pub represented_changed_lines: usize,
+    #[serde(default)]
+    pub partially_represented_changed_lines: usize,
+    #[serde(default)]
+    pub omitted_changed_lines: usize,
+    #[serde(default)]
+    pub duplicate_changed_line_assignments: usize,
+    #[serde(default)]
+    pub changed_line_gap_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub indivisible_omission_reasons: Vec<String>,
     pub is_complete: bool,
     pub notes: Vec<String>,
 }
@@ -252,6 +271,9 @@ pub struct SynthesisCoverageLedgerEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SynthesisSlot {
     pub slot_index: usize,
+    /// Stable deterministic identifier (`slot_<idx>_<blake3-short>`) preventing positional drift.
+    #[serde(default)]
+    pub slot_id: String,
     pub topic_label: String,
     pub group_ids: Vec<usize>,
     pub purposes: Vec<String>,
@@ -264,6 +286,23 @@ pub struct SynthesisSlot {
     pub source_categories: Vec<EvidenceCategory>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uncertainties: Vec<String>,
+}
+
+impl SynthesisSlot {
+    /// Return the stable deterministic ID for this slot (computing one if omitted in legacy JSON/tests).
+    pub fn effective_slot_id(&self) -> String {
+        if !self.slot_id.trim().is_empty() {
+            return self.slot_id.clone();
+        }
+        let mut h = blake3::Hasher::new();
+        h.update(format!("{}:", self.slot_index).as_bytes());
+        h.update(self.topic_label.as_bytes());
+        for gid in &self.group_ids {
+            h.update(format!(",{gid}").as_bytes());
+        }
+        let hex = h.finalize().to_hex();
+        format!("s{:02}_{}", self.slot_index, &hex[..6])
+    }
 }
 
 /// Deterministic synthesis plan guaranteeing exact group-to-slot coverage before inference.
@@ -427,8 +466,9 @@ impl SynthesisPlan {
                     }
                 }
             }
-            slots.push(SynthesisSlot {
+            let mut slot = SynthesisSlot {
                 slot_index,
+                slot_id: String::new(),
                 topic_label,
                 group_ids,
                 purposes,
@@ -438,7 +478,9 @@ impl SynthesisPlan {
                 evidence_ids,
                 source_categories: cats.into_iter().collect(),
                 uncertainties,
-            });
+            };
+            slot.slot_id = slot.effective_slot_id();
+            slots.push(slot);
         }
 
         let plan = Self {
@@ -641,12 +683,16 @@ pub struct HierarchicalBudgetLimits {
     pub max_files_per_unit: usize,
     pub max_diff_bytes_per_unit: usize,
     pub per_unit_output_tokens: u64,
+    /// Workload mode controlling cumulative operation budgets independently of `profile`.
+    #[serde(default)]
+    pub workload_mode: WorkloadMode,
 }
 
 impl HierarchicalBudgetLimits {
-    /// Derive conservative profile-specific hierarchical guardrails.
+    /// Derive conservative profile-specific hierarchical guardrails (`Standard` workload mode).
     ///
-    /// NOTE: Profiles control analysis effort and request budgets only — never commit style.
+    /// NOTE: Profiles control analysis effort and per-request allowances — independent of
+    /// commit style (`Detailed`/`Concise`) and `Extended`/`Custom` workload modes.
     pub fn for_profile(profile: ResourceProfile) -> Self {
         match profile {
             ResourceProfile::Simple => Self {
@@ -663,6 +709,7 @@ impl HierarchicalBudgetLimits {
                 max_files_per_unit: 8,
                 max_diff_bytes_per_unit: 24_576,
                 per_unit_output_tokens: 320,
+                workload_mode: WorkloadMode::Standard,
             },
             ResourceProfile::Balanced => Self {
                 profile,
@@ -678,6 +725,7 @@ impl HierarchicalBudgetLimits {
                 max_files_per_unit: 6,
                 max_diff_bytes_per_unit: 32_768,
                 per_unit_output_tokens: 384,
+                workload_mode: WorkloadMode::Standard,
             },
             ResourceProfile::Quality => Self {
                 profile,
@@ -693,27 +741,74 @@ impl HierarchicalBudgetLimits {
                 max_files_per_unit: 4,
                 max_diff_bytes_per_unit: 32_768,
                 per_unit_output_tokens: 448,
+                workload_mode: WorkloadMode::Standard,
             },
         }
     }
 
-    /// Hard upper bound on sequential batches per profile to prevent runaway loops.
+    /// Combine a `ResourceProfile` (per-request effort/allowances) with an independent
+    /// validated [`ResolvedWorkloadLimits`] (cumulative operation budgets).
+    ///
+    /// Per-request fields (`max_units_per_batch`, `max_files_per_unit`, `max_diff_bytes_per_unit`,
+    /// `per_unit_output_tokens`, `max_request_deadline`) always remain governed by `profile`.
+    pub fn for_profile_and_workload(
+        profile: ResourceProfile,
+        workload: &ResolvedWorkloadLimits,
+    ) -> Self {
+        let mut limits = Self::for_profile(profile);
+        let ceilings = WorkloadSafetyCeilings::default();
+        limits.workload_mode = workload.mode;
+        limits.max_operation_input_tokens = workload
+            .max_input_tokens
+            .min(ceilings.max_cumulative_input_tokens);
+        limits.max_operation_output_tokens = workload
+            .max_output_tokens
+            .min(ceilings.max_cumulative_output_tokens);
+        limits.max_operation_deadline = Duration::from_secs(
+            workload
+                .max_duration_secs
+                .min(ceilings.max_operation_duration_secs),
+        );
+        limits.max_total_analysis_units =
+            workload.max_analysis_units.min(ceilings.max_analysis_units);
+        limits.max_batches = workload.max_batches.min(ceilings.max_batches);
+        limits.max_requests_per_operation = workload
+            .max_requests
+            .min(ceilings.max_requests_per_operation);
+        limits
+    }
+
+    /// Build a [`ResolvedWorkloadLimits`] view capturing this struct's effective cumulative caps.
+    pub fn to_resolved_workload(&self) -> ResolvedWorkloadLimits {
+        ResolvedWorkloadLimits {
+            mode: self.workload_mode,
+            profile: self.profile,
+            max_input_tokens: self.max_operation_input_tokens,
+            max_output_tokens: self.max_operation_output_tokens,
+            max_duration_secs: self.max_operation_deadline.as_secs(),
+            max_analysis_units: self.hard_max_total_analysis_units(),
+            max_batches: self.hard_max_batches(),
+            max_requests: self
+                .max_requests_per_operation
+                .max(self.hard_max_total_analysis_units().saturating_add(1)),
+        }
+    }
+
+    /// Hard upper bound on sequential batches per profile/workload to prevent runaway loops.
     ///
     /// Distinct from concurrency: high pressure shrinks `max_units_per_batch`, scaling
     /// the allowed sequential batch count so total unit capacity stays bounded by the
-    /// profile's real hard unit cap and cumulative token budget rather than collapsing to 1.
+    /// hard unit cap and cumulative token budget rather than collapsing to 1.
     pub fn hard_max_batches(&self) -> usize {
         if self.max_units_per_batch == 0 || self.max_batches == 0 {
             return 0;
         }
-        let hard_units = match self.profile {
-            ResourceProfile::Simple => self.max_total_analysis_units.max(12),
-            ResourceProfile::Balanced => self.max_total_analysis_units.max(96),
-            ResourceProfile::Quality => self.max_total_analysis_units.max(320),
-        };
+        let ceilings = WorkloadSafetyCeilings::default();
+        let hard_units = self.hard_max_total_analysis_units();
         hard_units
             .div_ceil(self.max_units_per_batch)
             .max(self.max_batches)
+            .min(ceilings.max_batches)
     }
 
     /// Hard upper bound on total analysis units across all permitted sequential batches.
@@ -721,11 +816,16 @@ impl HierarchicalBudgetLimits {
         if self.max_units_per_batch == 0 {
             return 0;
         }
-        match self.profile {
-            ResourceProfile::Simple => self.max_total_analysis_units.max(12),
-            ResourceProfile::Balanced => self.max_total_analysis_units.max(96),
-            ResourceProfile::Quality => self.max_total_analysis_units.max(320),
-        }
+        let ceilings = WorkloadSafetyCeilings::default();
+        let floor = match (self.workload_mode, self.profile) {
+            (WorkloadMode::Standard, ResourceProfile::Simple) => 12,
+            (WorkloadMode::Standard, ResourceProfile::Balanced) => 96,
+            (WorkloadMode::Standard, ResourceProfile::Quality) => 320,
+            (WorkloadMode::Extended | WorkloadMode::Custom, _) => self.max_total_analysis_units,
+        };
+        self.max_total_analysis_units
+            .max(floor)
+            .min(ceilings.max_analysis_units)
     }
 
     /// Tighten limits conservatively under elevated/high resource pressure.
@@ -842,6 +942,12 @@ pub struct HierarchicalAnalysisPlan {
     pub max_units_per_batch: usize,
     #[serde(default)]
     pub max_total_analysis_units: usize,
+    #[serde(default)]
+    pub workload_mode: WorkloadMode,
+    #[serde(default)]
+    pub requires_workload_approval: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_preview: Option<WorkloadApprovalPreview>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub batches: Vec<AnalysisBatchPlan>,
     pub unit_labels: Vec<String>,
@@ -1180,4 +1286,6 @@ pub struct HierarchicalExecutionResult {
     pub newly_executed_units: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_pressure_level: Option<ResourcePressureLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_approval_preview: Option<WorkloadApprovalPreview>,
 }

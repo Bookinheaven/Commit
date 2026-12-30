@@ -31,6 +31,14 @@ pub(super) struct ProgressTracker {
     pub(super) unique_full_hunks: BTreeSet<(String, usize)>,
     pub(super) unique_partial_hunks: BTreeSet<(String, usize)>,
     pub(super) unique_omitted_hunks: BTreeSet<(String, usize)>,
+    pub(super) unique_full_changed_lines: BTreeSet<(String, usize, usize)>,
+    pub(super) unique_partial_changed_lines: BTreeSet<(String, usize, usize)>,
+    pub(super) unique_omitted_changed_lines: BTreeSet<(String, usize, usize)>,
+    pub(super) total_changed_lines: usize,
+    pub(super) assigned_changed_lines: usize,
+    pub(super) duplicate_changed_line_assignments: usize,
+    pub(super) changed_line_gap_count: usize,
+    pub(super) indivisible_omission_reasons: Vec<String>,
 }
 
 impl ProgressTracker {
@@ -144,11 +152,27 @@ impl ProgressTracker {
         coverage.fully_represented_hunks = self.unique_full_hunks.len();
         coverage.partially_represented_hunks = self.unique_partial_hunks.len();
         coverage.omitted_hunks = self.unique_omitted_hunks.len();
+        coverage.total_changed_lines = self.total_changed_lines;
+        coverage.assigned_changed_lines = self.assigned_changed_lines;
+        coverage.represented_changed_lines = self.unique_full_changed_lines.len();
+        coverage.partially_represented_changed_lines = self.unique_partial_changed_lines.len();
+        coverage.omitted_changed_lines = self
+            .unique_omitted_changed_lines
+            .len()
+            .max(self.changed_line_gap_count);
+        coverage.duplicate_changed_line_assignments = self.duplicate_changed_line_assignments;
+        coverage.changed_line_gap_count = self.changed_line_gap_count;
+        coverage.indivisible_omission_reasons = self.indivisible_omission_reasons.clone();
         coverage.is_complete = self.synthesis_completed
             && completed == total
             && failed == 0
             && interrupted == 0
             && pending == 0
+            && coverage.omitted_hunks == 0
+            && coverage.omitted_changed_lines == 0
+            && coverage.changed_line_gap_count == 0
+            && coverage.duplicate_changed_line_assignments == 0
+            && coverage.indivisible_omission_reasons.is_empty()
             && completed_batches == batch_plan.len()
             && coverage.failed_partitions == 0
             && coverage.analyzed_partitions == coverage.planned_partitions;
@@ -165,4 +189,109 @@ pub(super) fn count_summarized_files(
         .flat_map(|u| u.files.iter().map(|f| &f.path))
         .collect::<BTreeSet<_>>()
         .len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hierarchical::model::{AnalysisUnit, AnalysisUnitEvidence};
+
+    #[test]
+    fn completeness_gate_rejects_omitted_hunks_even_when_all_units_finish() {
+        let plan = AnalysisUnitPlan {
+            snapshot_fingerprint: crate::git::SnapshotFingerprint::new("fp".to_string()),
+            total_staged_files: 1,
+            units: vec![AnalysisUnit {
+                unit_id: 0,
+                label: "src/a.rs".to_string(),
+                grouping_basis: "singleton".to_string(),
+                is_heuristic_grouping: false,
+                subdivision_reason: None,
+                files: Vec::new(),
+                evidence: AnalysisUnitEvidence::default(),
+                sub_file_partition: None,
+            }],
+            cross_unit_relationships: Vec::new(),
+            subdivision_decisions: Vec::new(),
+            max_files_per_unit: 6,
+            max_diff_bytes_per_unit: 12_288,
+        };
+        let batches = vec![AnalysisBatchPlan {
+            batch_id: 0,
+            unit_ids: vec![0],
+            estimated_diff_bytes: 100,
+            estimated_tokens: 34,
+        }];
+        let mut summaries = BTreeMap::new();
+        summaries.insert(
+            0,
+            ChangeGroupSummary {
+                group_id: 0,
+                unit_label: "src/a.rs".to_string(),
+                group_purpose: "update a".to_string(),
+                changes: vec!["modify a".to_string()],
+                file_roles: Vec::new(),
+                relationships: Vec::new(),
+                uncertainties: Vec::new(),
+                implementation_anchors: Vec::new(),
+                evidence_ids: vec!["file:src/a.rs".to_string()],
+                source_categories: Vec::new(),
+                coverage_note: String::new(),
+            },
+        );
+        let mut tracker = ProgressTracker {
+            synthesis_completed: true,
+            ..Default::default()
+        };
+        tracker
+            .unique_full_hunks
+            .insert(("src/a.rs".to_string(), 0));
+        tracker
+            .unique_omitted_hunks
+            .insert(("src/a.rs".to_string(), 1));
+        let mut cov = AnalysisCoverageReport::default();
+        tracker.sync(&mut cov, &plan, &batches, &summaries);
+        assert_eq!(cov.omitted_hunks, 1);
+        assert!(!cov.is_complete, "omitted hunks must block completeness");
+
+        tracker.unique_omitted_hunks.clear();
+        tracker.sync(&mut cov, &plan, &batches, &summaries);
+        assert_eq!(cov.omitted_hunks, 0);
+        assert!(cov.is_complete);
+
+        tracker
+            .unique_omitted_changed_lines
+            .insert(("src/a.rs".to_string(), 0, 1));
+        tracker.sync(&mut cov, &plan, &batches, &summaries);
+        assert!(
+            !cov.is_complete,
+            "omitted changed lines must block completeness"
+        );
+        tracker.unique_omitted_changed_lines.clear();
+
+        tracker.changed_line_gap_count = 1;
+        tracker.sync(&mut cov, &plan, &batches, &summaries);
+        assert!(
+            !cov.is_complete,
+            "changed-line gaps must block completeness"
+        );
+        tracker.changed_line_gap_count = 0;
+
+        tracker.duplicate_changed_line_assignments = 1;
+        tracker.sync(&mut cov, &plan, &batches, &summaries);
+        assert!(
+            !cov.is_complete,
+            "duplicate changed-line ownership must block completeness"
+        );
+        tracker.duplicate_changed_line_assignments = 0;
+
+        tracker
+            .indivisible_omission_reasons
+            .push("blob.rs: indivisible".to_string());
+        tracker.sync(&mut cov, &plan, &batches, &summaries);
+        assert!(
+            !cov.is_complete,
+            "indivisible omissions must block completeness"
+        );
+    }
 }

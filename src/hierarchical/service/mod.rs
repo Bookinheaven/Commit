@@ -18,14 +18,14 @@ mod checkpoint;
 mod correction;
 pub(crate) mod group_analysis;
 pub(crate) mod helpers;
-mod partition_slice;
+pub(crate) mod partition_slice;
 mod progress;
 mod synthesis;
 
 pub use anchors::extract_changed_symbol_anchors;
 pub use correction::{
-    build_slot_correction_schema, build_subject_correction_schema, parse_slot_correction_fixes,
-    validate_subject_correction,
+    build_slot_correction_schema, build_slot_id_correction_schema, build_subject_correction_schema,
+    parse_slot_correction_fixes, parse_slot_id_correction_results, validate_subject_correction,
 };
 pub use group_analysis::{
     build_focused_group_catalog, build_group_summary_schema, parse_and_validate_group_summary,
@@ -33,8 +33,11 @@ pub use group_analysis::{
 };
 pub use partition_slice::aggregate_file_partition_summaries;
 pub use synthesis::{
-    build_synthesis_schema, build_synthesis_schema_for_plan, detect_cross_slot_mismatches,
-    parse_and_validate_synthesis, parse_and_validate_synthesis_for_plan,
+    MAX_SLOTS_PER_SYNTHESIS_GROUP, SMALL_MODEL_SYNTHESIS_CHUNK_SIZE, approx_model_billions,
+    assemble_multistage_synthesis_output, build_group_synthesis_schema, build_synthesis_schema,
+    build_synthesis_schema_for_plan, detect_cross_slot_mismatches, parse_and_validate_synthesis,
+    parse_and_validate_synthesis_for_plan, parse_group_synthesis_results,
+    select_synthesis_chunk_size,
 };
 
 use crate::analysis::{EvidenceCategory, ParserStatus, analyze_staged_changes};
@@ -68,7 +71,7 @@ use crate::supervisor::{
 use anchors::merge_specificity_anchors;
 use checkpoint::{persist_checkpoint, validate_and_load_checkpoint};
 use correction::{
-    build_slot_correction_prompt, build_subject_correction_prompt_with_scope_len,
+    build_slot_id_correction_prompt, build_subject_correction_prompt_with_scope_len,
     build_synthesis_revision_prompt, is_strict_non_regression, synthesis_revision_defects,
     synthesis_subject_defects,
 };
@@ -86,8 +89,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Instant, SystemTime};
 use synthesis::{
-    build_manifest_validation_package, build_synthesis_prompt_for_plan,
-    compute_synthesis_quality_warnings,
+    build_final_header_synthesis_prompt, build_final_header_synthesis_schema,
+    build_group_synthesis_prompt, build_manifest_validation_package,
+    build_synthesis_prompt_for_plan, compute_synthesis_quality_warnings,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -139,7 +143,21 @@ where
         controls: &ExecutionControls,
         now: SystemTime,
     ) -> HierarchicalExecutionResult {
-        self.execute_inner(repo_path, req, controls, now, false)
+        self.execute_inner(repo_path, req, controls, now, false, None)
+            .await
+    }
+
+    /// Execute with an explicit, envelope-bound [`crate::policy::WorkloadApproval`]
+    /// (required for `Extended` and `Custom` workload modes).
+    pub async fn execute_with_approval(
+        &self,
+        repo_path: &Path,
+        req: &HierarchicalAnalysisRequest,
+        approval: Option<&crate::policy::WorkloadApproval>,
+        controls: &ExecutionControls,
+        now: SystemTime,
+    ) -> HierarchicalExecutionResult {
+        self.execute_inner(repo_path, req, controls, now, false, approval)
             .await
     }
 
@@ -155,7 +173,21 @@ where
         controls: &ExecutionControls,
         now: SystemTime,
     ) -> HierarchicalExecutionResult {
-        self.execute_inner(repo_path, req, controls, now, true)
+        self.execute_inner(repo_path, req, controls, now, true, None)
+            .await
+    }
+
+    /// Strictly resume an existing checkpointed operation with an optional fresh
+    /// [`crate::policy::WorkloadApproval`] (required when switching modes or raising limits).
+    pub async fn execute_resume_with_approval(
+        &self,
+        repo_path: &Path,
+        req: &HierarchicalAnalysisRequest,
+        approval: Option<&crate::policy::WorkloadApproval>,
+        controls: &ExecutionControls,
+        now: SystemTime,
+    ) -> HierarchicalExecutionResult {
+        self.execute_inner(repo_path, req, controls, now, true, approval)
             .await
     }
 
@@ -166,6 +198,7 @@ where
         controls: &ExecutionControls,
         now: SystemTime,
         resume_strict: bool,
+        approval: Option<&crate::policy::WorkloadApproval>,
     ) -> HierarchicalExecutionResult {
         let overall_start = Instant::now();
         let op_cancel = controls.operation_token();
@@ -199,7 +232,8 @@ where
             }
         };
         let analysis = analyze_staged_changes(&self.git, &snapshot, &parsed_diff);
-        let unit_plan = build_analysis_unit_plan(&snapshot, &parsed_diff, &analysis, &req.limits);
+        let raw_unit_plan =
+            build_analysis_unit_plan(&snapshot, &parsed_diff, &analysis, &req.limits);
 
         // 2. Assess initial environment & policy.
         let assessment = self
@@ -212,6 +246,38 @@ where
             Some(&req.model_id),
             now,
         );
+        let (eff_limits, _) = req.limits.adjust_for_pressure(prelim.pressure_level);
+        let (unit_plan, part_diag) =
+            crate::hierarchical::partition::refine_unit_plan_for_rendered_budget(
+                &snapshot,
+                &parsed_diff,
+                &analysis,
+                raw_unit_plan,
+                prelim.max_estimated_input_tokens,
+                prelim.max_serialized_bytes,
+                eff_limits.per_unit_output_tokens,
+                prelim.safety_margin_tokens,
+            );
+        // Build exact changed-line index `(file_path, hunk_index) -> Vec<line_idx>` once.
+        let mut changed_line_map: BTreeMap<(String, usize), Vec<usize>> = BTreeMap::new();
+        for f in &parsed_diff.files {
+            let p_str = f.change.path.display_lossy();
+            for (hi, h) in f.hunks.iter().enumerate() {
+                let idxs: Vec<usize> = h
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(li, l)| {
+                        matches!(
+                            l.kind,
+                            crate::diff::DiffLineKind::Added | crate::diff::DiffLineKind::Removed
+                        )
+                        .then_some(li)
+                    })
+                    .collect();
+                changed_line_map.insert((p_str.clone(), hi), idxs);
+            }
+        }
         let disable_thinking = assessment
             .ollama
             .as_ref()
@@ -229,7 +295,6 @@ where
             prelim.max_estimated_input_tokens,
             est_total_diff_tokens,
         );
-        let (eff_limits, _) = req.limits.adjust_for_pressure(prelim.pressure_level);
 
         let planned_partitions = unit_plan
             .units
@@ -387,6 +452,67 @@ where
             }
         }
 
+        // Explicit approval gate for Extended / Custom workload modes (fail closed BEFORE any call).
+        if !resume_strict && req.limits.workload_mode.requires_explicit_approval() {
+            let requested_env = req
+                .limits
+                .to_resolved_workload()
+                .to_envelope(&req.model_id, &snap_fp);
+            let approval_err = match approval {
+                Some(appr) => appr.verify_for(&requested_env).err(),
+                None => Some(crate::policy::WorkloadPolicyError::ApprovalRequired {
+                    mode: req.limits.workload_mode,
+                    reason: format!(
+                        "mode {:?} requires explicit user approval bound to model '{}', snapshot, and finite envelope (in<={}, out<={}, dur<={}s, units<={}, batches<={})",
+                        req.limits.workload_mode,
+                        req.model_id,
+                        requested_env.max_input_tokens,
+                        requested_env.max_output_tokens,
+                        requested_env.max_duration_secs,
+                        requested_env.max_analysis_units,
+                        requested_env.max_batches,
+                    ),
+                }),
+            };
+            if let Some(err) = approval_err {
+                let mut preview = dry_plan.approval_preview.clone();
+                if let Some(p) = preview.as_mut() {
+                    p.envelope.model_id = req.model_id.clone();
+                }
+                let mut res = early_result(EarlyReturn {
+                    req,
+                    snap_fp: &snap_fp,
+                    state: OperationState::Failed,
+                    failure_kind: ExecutionFailureKind::PolicyRejected,
+                    group_failure_kind: None,
+                    message: err.to_string(),
+                    partial_output: None,
+                    plan: dry_plan,
+                    group_summaries: Vec::new(),
+                    ledger: None,
+                    synthesis_plan: None,
+                    coverage,
+                    requests_executed: 0,
+                    total_in_tokens: 0,
+                    total_out_tokens: 0,
+                    stage_timings: Vec::new(),
+                    warnings: vec![err.to_string()],
+                    checkpoint_retained: false,
+                    profile_recovery: None,
+                    interruption_classification: Some(
+                        InterruptionClassification::PermanentPolicyLimit,
+                    ),
+                    remaining_in: Some(eff_limits.max_operation_input_tokens),
+                    remaining_out: Some(eff_limits.max_operation_output_tokens),
+                    reused_units: 0,
+                    newly_executed_units: 0,
+                    pressure: Some(prelim.pressure_level),
+                });
+                res.workload_approval_preview = preview;
+                return res;
+            }
+        }
+
         // Enforce real resource-budget and hard sequential-batch safety limits.
         // Sequential batch count is NOT concurrency: workloads exceeding the default
         // `max_batches` count are allowed in additional sequential batches whenever they
@@ -444,6 +570,10 @@ where
                 prelim.pressure_level,
                 req.limits.profile,
             );
+            let mut ext_preview = dry_plan.approval_preview.clone();
+            if let Some(p) = ext_preview.as_mut() {
+                p.envelope.model_id = req.model_id.clone();
+            }
             let recovery = crate::generation::ProfileRecoveryInfo {
                 current_profile: req.limits.profile,
                 required_units: required_unit_count,
@@ -455,6 +585,7 @@ where
                 estimated_output_tokens: Some(est.total_output_tokens),
                 current_output_budget: Some(eff_limits.max_operation_output_tokens),
                 profile_matrix,
+                extended_approval_preview: ext_preview.clone(),
             };
             let alt_hint = if let Some(first) = alternatives.first() {
                 format!(
@@ -498,7 +629,7 @@ where
             coverage.notes.push(detail_msg.clone());
             dry_plan.warnings.push(detail_msg.clone());
             let err_warnings = dry_plan.warnings.clone();
-            return early_result(EarlyReturn {
+            let mut res = early_result(EarlyReturn {
                 req,
                 snap_fp: &snap_fp,
                 state: if is_temp_pressure {
@@ -533,6 +664,8 @@ where
                 newly_executed_units: 0,
                 pressure: Some(prelim.pressure_level),
             });
+            res.workload_approval_preview = ext_preview;
+            return res;
         }
         if batch_plan.len() > pref_max_batches {
             dry_plan.warnings.push(format!(
@@ -553,6 +686,7 @@ where
             req,
             &unit_plan,
             resume_strict,
+            approval,
             now,
         ) {
             Ok(l) => l,
@@ -602,8 +736,67 @@ where
         let total_elapsed = |start: Instant| prior_elapsed.saturating_add(start.elapsed());
         let mut tracker = ProgressTracker {
             submitted_units: requests_executed.min(unit_plan.units.len()),
+            total_changed_lines: part_diag.total_changed_lines,
+            assigned_changed_lines: part_diag.assigned_changed_lines,
+            duplicate_changed_line_assignments: part_diag.duplicate_changed_line_assignments,
+            changed_line_gap_count: part_diag.changed_line_gap_count,
+            indivisible_omission_reasons: part_diag.indivisible_units.clone(),
             ..Default::default()
         };
+        // Pre-populate changed-line coverage for validated units loaded from checkpoint.
+        for u in &unit_plan.units {
+            if !completed_summaries.contains_key(&u.unit_id) {
+                continue;
+            }
+            if let Some(sp) = &u.sub_file_partition {
+                let p_str = sp.file_path.display_lossy();
+                if let Some((s, e)) = sp.line_range {
+                    if let Some(&orig_hi) = sp.hunk_indices.first()
+                        && let Some(cl) = changed_line_map.get(&(p_str.clone(), orig_hi))
+                    {
+                        for &li in cl {
+                            if li >= s && li < e {
+                                tracker.unique_full_changed_lines.insert((
+                                    p_str.clone(),
+                                    orig_hi,
+                                    li,
+                                ));
+                            }
+                        }
+                        tracker.unique_full_hunks.insert((p_str, orig_hi));
+                    }
+                } else {
+                    for &orig_hi in &sp.hunk_indices {
+                        if let Some(cl) = changed_line_map.get(&(p_str.clone(), orig_hi)) {
+                            for &li in cl {
+                                tracker.unique_full_changed_lines.insert((
+                                    p_str.clone(),
+                                    orig_hi,
+                                    li,
+                                ));
+                            }
+                        }
+                        tracker.unique_full_hunks.insert((p_str.clone(), orig_hi));
+                    }
+                }
+            } else {
+                for f in &u.files {
+                    let p_str = f.path.display_lossy();
+                    for orig_hi in 0..f.hunk_count {
+                        if let Some(cl) = changed_line_map.get(&(p_str.clone(), orig_hi)) {
+                            for &li in cl {
+                                tracker.unique_full_changed_lines.insert((
+                                    p_str.clone(),
+                                    orig_hi,
+                                    li,
+                                ));
+                            }
+                        }
+                        tracker.unique_full_hunks.insert((p_str.clone(), orig_hi));
+                    }
+                }
+            }
+        }
         let mut stage_timings = Vec::new();
         let mut warnings = Vec::new();
         let mut seen_warnings: BTreeSet<String> = BTreeSet::new();
@@ -620,6 +813,10 @@ where
         let mut op_output_cap = eff_limits
             .max_operation_output_tokens
             .min(req.limits.max_operation_output_tokens);
+        if let Some(env) = &loaded.approved_envelope {
+            op_input_cap = op_input_cap.min(env.max_input_tokens);
+            op_output_cap = op_output_cap.min(env.max_output_tokens);
+        }
         let orig_in_cap = req.limits.max_operation_input_tokens;
         let orig_out_cap = req.limits.max_operation_output_tokens;
 
@@ -652,10 +849,12 @@ where
                             requests_executed,
                             total_elapsed(overall_start).as_millis() as u64,
                             Some(unit.unit_id),
-                            CheckpointStatus::Cancelled,
+                            CheckpointStatus::Paused,
                             false,
-                            Some("ExternalInterruption"),
-                            None,
+                            Some("UserCancelled"),
+                            Some(
+                                "operation cancelled by user; completed summaries preserved for resume",
+                            ),
                             now,
                         )
                     };
@@ -1323,17 +1522,23 @@ where
                                 total_elapsed(overall_start).as_millis() as u64,
                                 Some(unit.unit_id),
                                 if is_cancel {
-                                    CheckpointStatus::Cancelled
+                                    CheckpointStatus::Paused
                                 } else {
                                     CheckpointStatus::Interrupted
                                 },
                                 false,
                                 Some(if is_cancel {
-                                    "ExternalInterruption"
+                                    "UserCancelled"
                                 } else {
                                     "ExecutionFailure"
                                 }),
-                                None,
+                                if is_cancel {
+                                    Some(
+                                        "operation cancelled by user; completed summaries preserved for resume",
+                                    )
+                                } else {
+                                    None
+                                },
                                 now,
                             )
                         };
@@ -1555,11 +1760,95 @@ where
                             .as_ref()
                             .and_then(|sp| sp.hunk_indices.get(local_hi).copied())
                             .unwrap_or(local_hi);
-                        let hk = (p_str, orig_hi);
+                        let hk = (p_str.clone(), orig_hi);
                         if !tracker.unique_full_hunks.contains(&hk)
                             && !tracker.unique_partial_hunks.contains(&hk)
                         {
                             tracker.unique_omitted_hunks.insert(hk);
+                        }
+                        if let Some(cl) = changed_line_map.get(&(p_str.clone(), orig_hi)) {
+                            let (lo, hi_end) = unit
+                                .sub_file_partition
+                                .as_ref()
+                                .and_then(|sp| sp.line_range)
+                                .unwrap_or((0, usize::MAX));
+                            for &li in cl {
+                                if li >= lo && li < hi_end {
+                                    let clk = (p_str.clone(), orig_hi, li);
+                                    if !tracker.unique_full_changed_lines.contains(&clk)
+                                        && !tracker.unique_partial_changed_lines.contains(&clk)
+                                    {
+                                        tracker.unique_omitted_changed_lines.insert(clk);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Record exact changed-line representation for included diff slices.
+                for sf in &unit_pkg.selected_files {
+                    let p_str = sf.file_path.display_lossy();
+                    if let Some(sp) = &unit.sub_file_partition {
+                        if let Some((s, e)) = sp.line_range {
+                            let is_part = sf.hunks.iter().any(|h| h.is_partial);
+                            if let Some(&orig_hi) = sp.hunk_indices.first()
+                                && let Some(cl) = changed_line_map.get(&(p_str.clone(), orig_hi))
+                            {
+                                for &li in cl {
+                                    if li >= s && li < e {
+                                        let clk = (p_str.clone(), orig_hi, li);
+                                        tracker.unique_omitted_changed_lines.remove(&clk);
+                                        if is_part {
+                                            tracker
+                                                .unique_partial_changed_lines
+                                                .insert(clk.clone());
+                                            tracker.unique_full_changed_lines.remove(&clk);
+                                        } else if !tracker
+                                            .unique_partial_changed_lines
+                                            .contains(&clk)
+                                        {
+                                            tracker.unique_full_changed_lines.insert(clk);
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            for (local_i, h) in sf.hunks.iter().enumerate() {
+                                let orig_hi =
+                                    sp.hunk_indices.get(local_i).copied().unwrap_or(local_i);
+                                if let Some(cl) = changed_line_map.get(&(p_str.clone(), orig_hi)) {
+                                    for &li in cl {
+                                        let clk = (p_str.clone(), orig_hi, li);
+                                        tracker.unique_omitted_changed_lines.remove(&clk);
+                                        if h.is_partial {
+                                            tracker
+                                                .unique_partial_changed_lines
+                                                .insert(clk.clone());
+                                            tracker.unique_full_changed_lines.remove(&clk);
+                                        } else if !tracker
+                                            .unique_partial_changed_lines
+                                            .contains(&clk)
+                                        {
+                                            tracker.unique_full_changed_lines.insert(clk);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for h in &sf.hunks {
+                            if let Some(cl) = changed_line_map.get(&(p_str.clone(), h.hunk_index)) {
+                                for &li in cl {
+                                    let clk = (p_str.clone(), h.hunk_index, li);
+                                    tracker.unique_omitted_changed_lines.remove(&clk);
+                                    if h.is_partial {
+                                        tracker.unique_partial_changed_lines.insert(clk.clone());
+                                        tracker.unique_full_changed_lines.remove(&clk);
+                                    } else if !tracker.unique_partial_changed_lines.contains(&clk) {
+                                        tracker.unique_full_changed_lines.insert(clk);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1844,17 +2133,341 @@ where
             );
         }
 
-        let (synth_sys, synth_user) = build_synthesis_prompt_for_plan(
-            &snapshot,
-            &synthesis_plan,
-            &unit_plan.cross_unit_relationships,
-            &req.convention_rules,
-            req.options.developer_context.as_deref(),
-        );
         let estimator = ApproxCharsPerTokenEstimator::default();
+        const MIN_SYNTH_OUTPUT_TOKENS: u64 = 128;
+        let synth_chunk_size = select_synthesis_chunk_size(
+            &req.model_id,
+            None,
+            prelim.reserved_output_tokens,
+            cur_pressure,
+        );
+        let use_multistage_synth = synthesis_plan.slots.len() > synth_chunk_size;
+        let mut completed_synth_slots: BTreeMap<usize, String> =
+            loaded.completed_synthesis_slots.clone();
+        let mut completed_synth_by_slot_id: BTreeMap<String, String> =
+            loaded.completed_synthesis_by_slot_id.clone();
+        for slot in &synthesis_plan.slots {
+            let sid = slot.effective_slot_id();
+            if let Some(b) = completed_synth_by_slot_id.get(&sid) {
+                completed_synth_slots
+                    .entry(slot.slot_index)
+                    .or_insert_with(|| b.clone());
+            }
+        }
+        let mut completed_stage_b_header: Option<String> = loaded.completed_stage_b_header.clone();
+        let mut completed_corrected_slots: BTreeMap<String, String> =
+            loaded.completed_corrected_slots.clone();
+        let mut attempted_correction_slot_ids: BTreeSet<String> =
+            loaded.attempted_correction_slot_ids.clone();
+        // Expand cumulative request cap for required bounded Stage-A synthesis requests.
+        // Bounded corrections ONLY run within remaining headroom — never silently overriding
+        // an explicit tight single-batch `max_requests_per_operation` cap.
+        let extra_synth_reqs = if use_multistage_synth {
+            synthesis_plan.slots.len().div_ceil(synth_chunk_size)
+        } else {
+            0
+        };
+        let extra_corr_reqs =
+            if eff_limits.workload_mode.requires_explicit_approval() || batch_plan.len() > 1 {
+                synthesis_plan.slots.len().div_ceil(synth_chunk_size)
+            } else {
+                0
+            };
+        let eff_request_cap = eff_request_cap
+            .saturating_add(extra_synth_reqs)
+            .saturating_add(extra_corr_reqs);
+
+        if use_multistage_synth {
+            // Stage A: bounded slot-ID-keyed chunks (model-aware: 4 for <=4B, up to 8 for larger).
+            for (g_idx, chunk) in synthesis_plan.slots.chunks(synth_chunk_size).enumerate() {
+                let expected_ids: Vec<String> = chunk
+                    .iter()
+                    .map(crate::hierarchical::model::SynthesisSlot::effective_slot_id)
+                    .collect();
+                if chunk.iter().zip(expected_ids.iter()).all(|(s, sid)| {
+                    completed_synth_by_slot_id.contains_key(sid)
+                        || completed_synth_slots.contains_key(&s.slot_index)
+                }) {
+                    continue;
+                }
+                let (g_sys, g_user) = build_group_synthesis_prompt(chunk);
+                let est_g_in = estimator.estimate_text(&g_sys) + estimator.estimate_text(&g_user);
+                let g_out_cap = prelim
+                    .reserved_output_tokens
+                    .min(op_output_cap.saturating_sub(total_out_tokens));
+                let g_policy_ceiling = prelim
+                    .max_estimated_input_tokens
+                    .saturating_add(g_out_cap)
+                    .saturating_add(prelim.safety_margin_tokens)
+                    .clamp(2_048, 16_384);
+                let g_needed_ctx = est_g_in
+                    .saturating_add(g_out_cap)
+                    .saturating_add(prelim.safety_margin_tokens);
+                let g_elapsed = total_elapsed(overall_start);
+                if total_in_tokens.saturating_add(est_g_in) > op_input_cap
+                    || g_out_cap < MIN_SYNTH_OUTPUT_TOKENS
+                    || g_needed_ctx > g_policy_ceiling
+                    || requests_executed >= eff_request_cap
+                    || g_elapsed >= eff_limits.max_operation_deadline
+                {
+                    let reason = format!(
+                        "bounded group synthesis #{g_idx} halted safely (used_in={total_in_tokens}/{op_input_cap}, used_out={total_out_tokens}/{op_output_cap}, reqs={requests_executed}/{eff_request_cap}, elapsed={}s/{}s)",
+                        g_elapsed.as_secs(),
+                        eff_limits.max_operation_deadline.as_secs()
+                    );
+                    tracker.sync(&mut coverage, &unit_plan, &batch_plan, &completed_summaries);
+                    let retained = persist_checkpoint(
+                        self.checkpoints.as_ref(),
+                        &mut cp_record,
+                        &completed_summaries,
+                        &completed_usage,
+                        &coverage,
+                        total_in_tokens,
+                        total_out_tokens,
+                        requests_executed,
+                        g_elapsed.as_millis() as u64,
+                        Some(unit_plan.units.len()),
+                        CheckpointStatus::Paused,
+                        true,
+                        Some("PermanentPolicyLimit"),
+                        Some(&reason),
+                        now,
+                    );
+                    return early_result(EarlyReturn {
+                        req,
+                        snap_fp: &snap_fp,
+                        state: OperationState::Failed,
+                        failure_kind: ExecutionFailureKind::PolicyRejected,
+                        group_failure_kind: None,
+                        message: reason,
+                        partial_output: None,
+                        plan: dry_plan,
+                        group_summaries: ordered_summaries,
+                        ledger: Some(ledger),
+                        synthesis_plan: Some(synthesis_plan),
+                        coverage,
+                        requests_executed,
+                        total_in_tokens,
+                        total_out_tokens,
+                        stage_timings,
+                        warnings,
+                        checkpoint_retained: retained,
+                        profile_recovery: None,
+                        interruption_classification: Some(
+                            InterruptionClassification::PermanentPolicyLimit,
+                        ),
+                        remaining_in: Some(op_input_cap.saturating_sub(total_in_tokens)),
+                        remaining_out: Some(op_output_cap.saturating_sub(total_out_tokens)),
+                        reused_units: reused_units_from_checkpoint,
+                        newly_executed_units,
+                        pressure: Some(cur_pressure),
+                    });
+                }
+                let g_deadline = eff_limits
+                    .max_operation_deadline
+                    .saturating_sub(g_elapsed)
+                    .min(eff_limits.max_request_deadline);
+                let g_ctx = g_needed_ctx
+                    .div_ceil(1024)
+                    .saturating_mul(1024)
+                    .clamp(2_048, g_policy_ceiling);
+                let g_req = ProviderRequest::new(
+                    &req.model_id,
+                    vec![
+                        ProviderMessage::system(g_sys),
+                        ProviderMessage::user(g_user),
+                    ],
+                )
+                .with_max_output_tokens(g_out_cap)
+                .with_context_window_tokens(g_ctx)
+                .with_response_schema(build_group_synthesis_schema(&expected_ids))
+                .with_thinking_mode(thinking_mode)
+                .with_temperature(req.options.temperature.unwrap_or(0.1));
+
+                let gt0 = Instant::now();
+                requests_executed += 1;
+                let g_resp = match stream_chat_with_deadline(
+                    &self.provider,
+                    &g_req,
+                    &op_cancel,
+                    g_deadline,
+                    &format!("group synthesis #{g_idx}"),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(err) => {
+                        tracker.sync(&mut coverage, &unit_plan, &batch_plan, &completed_summaries);
+                        let retained = persist_checkpoint(
+                            self.checkpoints.as_ref(),
+                            &mut cp_record,
+                            &completed_summaries,
+                            &completed_usage,
+                            &coverage,
+                            total_in_tokens,
+                            total_out_tokens,
+                            requests_executed,
+                            total_elapsed(overall_start).as_millis() as u64,
+                            Some(unit_plan.units.len()),
+                            CheckpointStatus::Interrupted,
+                            false,
+                            Some("ExecutionFailure"),
+                            None,
+                            now,
+                        );
+                        return early_result(EarlyReturn {
+                            req,
+                            snap_fp: &snap_fp,
+                            state: OperationState::Failed,
+                            failure_kind: ExecutionFailureKind::Failed,
+                            group_failure_kind: Some(GroupFailureKind::ProviderFailure),
+                            message: format!("group synthesis #{g_idx} failed: {}", err.message),
+                            partial_output: truncate_partial_output(&err.partial_text),
+                            plan: dry_plan,
+                            group_summaries: ordered_summaries,
+                            ledger: Some(ledger),
+                            synthesis_plan: Some(synthesis_plan),
+                            coverage,
+                            requests_executed,
+                            total_in_tokens,
+                            total_out_tokens,
+                            stage_timings,
+                            warnings,
+                            checkpoint_retained: retained,
+                            profile_recovery: None,
+                            interruption_classification: Some(
+                                InterruptionClassification::ExecutionFailure,
+                            ),
+                            remaining_in: Some(op_input_cap.saturating_sub(total_in_tokens)),
+                            remaining_out: Some(op_output_cap.saturating_sub(total_out_tokens)),
+                            reused_units: reused_units_from_checkpoint,
+                            newly_executed_units,
+                            pressure: Some(cur_pressure),
+                        });
+                    }
+                };
+                let g_in = g_resp.usage.as_ref().and_then(|u| u.input_tokens);
+                let g_out = g_resp.usage.as_ref().and_then(|u| u.output_tokens);
+                total_in_tokens = total_in_tokens.saturating_add(g_in.unwrap_or(est_g_in));
+                total_out_tokens = total_out_tokens.saturating_add(g_out.unwrap_or(0));
+                stage_timings.push(StageTimingRecord {
+                    stage_label: format!("synth_group#{g_idx}"),
+                    unit_id: None,
+                    batch_id: None,
+                    input_tokens: g_in,
+                    output_tokens: g_out,
+                    elapsed_ms: gt0.elapsed().as_millis() as u64,
+                });
+                let by_id = match parse_group_synthesis_results(&g_resp.text, &expected_ids) {
+                    Ok(m) => m,
+                    Err((gkind, msg)) => {
+                        let gfail = if g_out.is_some_and(|t| t >= g_out_cap)
+                            && looks_truncated_json(&g_resp.text)
+                        {
+                            GroupFailureKind::OutputTokenExhaustion
+                        } else {
+                            gkind
+                        };
+                        tracker.sync(&mut coverage, &unit_plan, &batch_plan, &completed_summaries);
+                        let retained = persist_checkpoint(
+                            self.checkpoints.as_ref(),
+                            &mut cp_record,
+                            &completed_summaries,
+                            &completed_usage,
+                            &coverage,
+                            total_in_tokens,
+                            total_out_tokens,
+                            requests_executed,
+                            total_elapsed(overall_start).as_millis() as u64,
+                            Some(unit_plan.units.len()),
+                            CheckpointStatus::Interrupted,
+                            false,
+                            Some("ExecutionFailure"),
+                            Some(&msg),
+                            now,
+                        );
+                        return early_result(EarlyReturn {
+                            req,
+                            snap_fp: &snap_fp,
+                            state: OperationState::Failed,
+                            failure_kind: ExecutionFailureKind::Failed,
+                            group_failure_kind: Some(gfail),
+                            message: format!("group synthesis #{g_idx} validation failed: {msg}"),
+                            partial_output: truncate_partial_output(&g_resp.text),
+                            plan: dry_plan,
+                            group_summaries: ordered_summaries,
+                            ledger: Some(ledger),
+                            synthesis_plan: Some(synthesis_plan),
+                            coverage,
+                            requests_executed,
+                            total_in_tokens,
+                            total_out_tokens,
+                            stage_timings,
+                            warnings,
+                            checkpoint_retained: retained,
+                            profile_recovery: None,
+                            interruption_classification: Some(
+                                InterruptionClassification::ExecutionFailure,
+                            ),
+                            remaining_in: Some(op_input_cap.saturating_sub(total_in_tokens)),
+                            remaining_out: Some(op_output_cap.saturating_sub(total_out_tokens)),
+                            reused_units: reused_units_from_checkpoint,
+                            newly_executed_units,
+                            pressure: Some(cur_pressure),
+                        });
+                    }
+                };
+                for (slot, sid) in chunk.iter().zip(expected_ids.iter()) {
+                    if let Some(btext) = by_id.get(sid) {
+                        completed_synth_by_slot_id.insert(sid.clone(), btext.clone());
+                        completed_synth_slots.insert(slot.slot_index, btext.clone());
+                    }
+                }
+                if let Some(cp) = cp_record.as_mut() {
+                    cp.execution_metadata.completed_synthesis_slots = completed_synth_slots.clone();
+                    cp.execution_metadata.completed_synthesis_by_slot_id =
+                        completed_synth_by_slot_id.clone();
+                }
+                tracker.sync(&mut coverage, &unit_plan, &batch_plan, &completed_summaries);
+                let _ = persist_checkpoint(
+                    self.checkpoints.as_ref(),
+                    &mut cp_record,
+                    &completed_summaries,
+                    &completed_usage,
+                    &coverage,
+                    total_in_tokens,
+                    total_out_tokens,
+                    requests_executed,
+                    total_elapsed(overall_start).as_millis() as u64,
+                    Some(unit_plan.units.len()),
+                    CheckpointStatus::Paused,
+                    true,
+                    Some("SynthesisInProgress"),
+                    None,
+                    now,
+                );
+            }
+        }
+
+        let (synth_sys, synth_user) = if use_multistage_synth {
+            build_final_header_synthesis_prompt(
+                &snapshot,
+                &synthesis_plan,
+                &completed_synth_slots,
+                &req.convention_rules,
+                req.options.developer_context.as_deref(),
+            )
+        } else {
+            build_synthesis_prompt_for_plan(
+                &snapshot,
+                &synthesis_plan,
+                &unit_plan.cross_unit_relationships,
+                &req.convention_rules,
+                req.options.developer_context.as_deref(),
+            )
+        };
         let est_synth_in =
             estimator.estimate_text(&synth_sys) + estimator.estimate_text(&synth_user);
-        const MIN_SYNTH_OUTPUT_TOKENS: u64 = 128;
         let synth_output_cap = prelim
             .reserved_output_tokens
             .min(op_output_cap.saturating_sub(total_out_tokens));
@@ -2009,41 +2622,147 @@ where
                 pressure: Some(cur_pressure),
             });
         }
-        let synth_schema = build_synthesis_schema_for_plan(&synthesis_plan, &req.convention_rules);
+        let synth_schema = if use_multistage_synth {
+            build_final_header_synthesis_schema(&req.convention_rules)
+        } else {
+            build_synthesis_schema_for_plan(&synthesis_plan, &req.convention_rules)
+        };
         let synth_ctx = synth_needed_ctx
             .div_ceil(1024)
             .saturating_mul(1024)
             .clamp(2_048, synth_policy_ceiling);
 
-        let synth_req = ProviderRequest::new(
-            &req.model_id,
-            vec![
-                ProviderMessage::system(synth_sys),
-                ProviderMessage::user(synth_user),
-            ],
-        )
-        .with_max_output_tokens(synth_output_cap)
-        .with_context_window_tokens(synth_ctx)
-        .with_response_schema(synth_schema.clone())
-        .with_thinking_mode(thinking_mode)
-        .with_temperature(req.options.temperature.unwrap_or(0.1));
-
-        let synth_t0 = Instant::now();
-        requests_executed += 1;
-        let synth_resp = match stream_chat_with_deadline(
-            &self.provider,
-            &synth_req,
-            &op_cancel,
-            synth_req_deadline,
-            "final synthesis",
-        )
-        .await
+        let (synth_text, s_out, synth_usage, synth_metrics) = if let Some(cached_hdr) =
+            completed_stage_b_header.clone()
         {
-            Ok(r) => r,
-            Err(err) => {
-                let retained = {
+            (cached_hdr, None, None, None)
+        } else {
+            let synth_req = ProviderRequest::new(
+                &req.model_id,
+                vec![
+                    ProviderMessage::system(synth_sys),
+                    ProviderMessage::user(synth_user),
+                ],
+            )
+            .with_max_output_tokens(synth_output_cap)
+            .with_context_window_tokens(synth_ctx)
+            .with_response_schema(synth_schema.clone())
+            .with_thinking_mode(thinking_mode)
+            .with_temperature(req.options.temperature.unwrap_or(0.1));
+
+            let synth_t0 = Instant::now();
+            requests_executed += 1;
+            let synth_resp = match stream_chat_with_deadline(
+                &self.provider,
+                &synth_req,
+                &op_cancel,
+                synth_req_deadline,
+                "final synthesis",
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    let retained = {
+                        tracker.sync(&mut coverage, &unit_plan, &batch_plan, &completed_summaries);
+                        persist_checkpoint(
+                            self.checkpoints.as_ref(),
+                            &mut cp_record,
+                            &completed_summaries,
+                            &completed_usage,
+                            &coverage,
+                            total_in_tokens,
+                            total_out_tokens,
+                            requests_executed,
+                            total_elapsed(overall_start).as_millis() as u64,
+                            None,
+                            CheckpointStatus::Interrupted,
+                            false,
+                            Some("ExecutionFailure"),
+                            None,
+                            now,
+                        )
+                    };
+                    let gfail =
+                        if err.kind == crate::provider::ProviderErrorKind::PrematureStreamEnd {
+                            GroupFailureKind::PrematureStreamEnd
+                        } else {
+                            GroupFailureKind::ProviderFailure
+                        };
+                    return early_result(EarlyReturn {
+                        req,
+                        snap_fp: &snap_fp,
+                        state: OperationState::Failed,
+                        failure_kind: ExecutionFailureKind::Failed,
+                        group_failure_kind: Some(gfail),
+                        message: format!("synthesis failed: {}", err.message),
+                        partial_output: truncate_partial_output(&err.partial_text),
+                        plan: dry_plan,
+                        group_summaries: ordered_summaries,
+                        ledger: Some(ledger),
+                        synthesis_plan: Some(synthesis_plan),
+                        coverage,
+                        requests_executed,
+                        total_in_tokens,
+                        total_out_tokens,
+                        stage_timings,
+                        warnings,
+                        checkpoint_retained: retained,
+                        profile_recovery: None,
+                        interruption_classification: Some(
+                            InterruptionClassification::ExecutionFailure,
+                        ),
+                        remaining_in: Some(op_input_cap.saturating_sub(total_in_tokens)),
+                        remaining_out: Some(op_output_cap.saturating_sub(total_out_tokens)),
+                        reused_units: reused_units_from_checkpoint,
+                        newly_executed_units,
+                        pressure: Some(cur_pressure),
+                    });
+                }
+            };
+            let synth_ms = synth_t0.elapsed().as_millis() as u64;
+            let s_in = synth_resp.usage.as_ref().and_then(|u| u.input_tokens);
+            let s_out = synth_resp.usage.as_ref().and_then(|u| u.output_tokens);
+            total_in_tokens = total_in_tokens.saturating_add(s_in.unwrap_or(est_synth_in));
+            total_out_tokens = total_out_tokens.saturating_add(s_out.unwrap_or(0));
+            stage_timings.push(StageTimingRecord {
+                stage_label: "synthesis".to_string(),
+                unit_id: None,
+                batch_id: None,
+                input_tokens: s_in,
+                output_tokens: s_out,
+                elapsed_ms: synth_ms,
+            });
+            (synth_resp.text, s_out, synth_resp.usage, synth_resp.metrics)
+        };
+
+        // Parse & deterministically assemble SynthesisOutput from slot-ID-verified bullets.
+        let parse_res = if use_multistage_synth {
+            assemble_multistage_synthesis_output(
+                &synth_text,
+                &synthesis_plan,
+                &completed_synth_slots,
+                &synth_catalog,
+                &req.convention_rules,
+            )
+        } else {
+            parse_and_validate_synthesis_for_plan(
+                &synth_text,
+                &synthesis_plan,
+                &synth_catalog,
+                &req.convention_rules,
+            )
+        };
+        let mut synth_out = match parse_res {
+            Ok(p) => {
+                if use_multistage_synth && completed_stage_b_header.is_none() {
+                    completed_stage_b_header = Some(synth_text.clone());
+                    if let Some(cp) = cp_record.as_mut() {
+                        cp.execution_metadata.completed_stage_b_header =
+                            completed_stage_b_header.clone();
+                    }
                     tracker.sync(&mut coverage, &unit_plan, &batch_plan, &completed_summaries);
-                    persist_checkpoint(
+                    let _ = persist_checkpoint(
                         self.checkpoints.as_ref(),
                         &mut cp_record,
                         &completed_summaries,
@@ -2053,74 +2772,20 @@ where
                         total_out_tokens,
                         requests_executed,
                         total_elapsed(overall_start).as_millis() as u64,
-                        None,
-                        CheckpointStatus::Interrupted,
-                        false,
-                        Some("ExecutionFailure"),
+                        Some(unit_plan.units.len()),
+                        CheckpointStatus::Paused,
+                        true,
+                        Some("StageBCompleted"),
                         None,
                         now,
-                    )
-                };
-                let gfail = if err.kind == crate::provider::ProviderErrorKind::PrematureStreamEnd {
-                    GroupFailureKind::PrematureStreamEnd
-                } else {
-                    GroupFailureKind::ProviderFailure
-                };
-                return early_result(EarlyReturn {
-                    req,
-                    snap_fp: &snap_fp,
-                    state: OperationState::Failed,
-                    failure_kind: ExecutionFailureKind::Failed,
-                    group_failure_kind: Some(gfail),
-                    message: format!("synthesis failed: {}", err.message),
-                    partial_output: truncate_partial_output(&err.partial_text),
-                    plan: dry_plan,
-                    group_summaries: ordered_summaries,
-                    ledger: Some(ledger),
-                    synthesis_plan: Some(synthesis_plan),
-                    coverage,
-                    requests_executed,
-                    total_in_tokens,
-                    total_out_tokens,
-                    stage_timings,
-                    warnings,
-                    checkpoint_retained: retained,
-                    profile_recovery: None,
-                    interruption_classification: Some(InterruptionClassification::ExecutionFailure),
-                    remaining_in: Some(op_input_cap.saturating_sub(total_in_tokens)),
-                    remaining_out: Some(op_output_cap.saturating_sub(total_out_tokens)),
-                    reused_units: reused_units_from_checkpoint,
-                    newly_executed_units,
-                    pressure: Some(cur_pressure),
-                });
+                    );
+                }
+                p
             }
-        };
-        let synth_ms = synth_t0.elapsed().as_millis() as u64;
-        let s_in = synth_resp.usage.as_ref().and_then(|u| u.input_tokens);
-        let s_out = synth_resp.usage.as_ref().and_then(|u| u.output_tokens);
-        total_in_tokens = total_in_tokens.saturating_add(s_in.unwrap_or(est_synth_in));
-        total_out_tokens = total_out_tokens.saturating_add(s_out.unwrap_or(0));
-        stage_timings.push(StageTimingRecord {
-            stage_label: "synthesis".to_string(),
-            unit_id: None,
-            batch_id: None,
-            input_tokens: s_in,
-            output_tokens: s_out,
-            elapsed_ms: synth_ms,
-        });
-
-        // Parse & deterministically assemble SynthesisOutput from slot-indexed `bullet_texts`.
-        let mut synth_out = match parse_and_validate_synthesis_for_plan(
-            &synth_resp.text,
-            &synthesis_plan,
-            &synth_catalog,
-            &req.convention_rules,
-        ) {
-            Ok(p) => p,
             Err((raw_kind, err)) => {
                 let gfail = if s_out.is_some_and(|t| t >= synth_output_cap)
                     && (raw_kind == GroupFailureKind::MalformedJson
-                        || looks_truncated_json(&synth_resp.text))
+                        || looks_truncated_json(&synth_text))
                 {
                     GroupFailureKind::OutputTokenExhaustion
                 } else {
@@ -2153,7 +2818,7 @@ where
                     failure_kind: ExecutionFailureKind::Failed,
                     group_failure_kind: Some(gfail),
                     message: format!("synthesis validation failed: {err}"),
-                    partial_output: truncate_partial_output(&synth_resp.text),
+                    partial_output: truncate_partial_output(&synth_text),
                     plan: dry_plan,
                     group_summaries: ordered_summaries,
                     ledger: Some(ledger),
@@ -2175,6 +2840,30 @@ where
                 });
             }
         };
+        // Re-apply any previously validated corrections restored from checkpoint.
+        if !completed_corrected_slots.is_empty() {
+            for slot in &synthesis_plan.slots {
+                let sid = slot.effective_slot_id();
+                if let Some(fixed) = completed_corrected_slots.get(&sid)
+                    && let Some(b) = synth_out.implementation_bullets.get_mut(slot.slot_index)
+                {
+                    b.text = fixed.clone();
+                }
+            }
+            let title_only = synth_out
+                .subject
+                .split_once(':')
+                .map(|(_, r)| r.trim().to_string())
+                .unwrap_or_else(|| synth_out.subject.clone());
+            synth_out.quality_warnings = compute_synthesis_quality_warnings(
+                &synth_out.subject,
+                &title_only,
+                &synth_out.overview,
+                &synthesis_plan,
+                &synth_out.implementation_bullets,
+                &req.convention_rules,
+            );
+        }
 
         let validation_pkg = build_manifest_validation_package(&snapshot, &parsed_diff, &analysis);
         let resolved_scope = crate::generation::scope::resolve_scope_with_feedback(
@@ -2191,42 +2880,65 @@ where
             .map(|s| s.chars().count() + 2) // "(scope)"
             .unwrap_or(0);
 
-        // Bounded 1-shot corrective synthesis ONLY when cross-slot contamination is detected
-        // and all operation-wide request, token, deadline, and snapshot budgets permit it.
-        let mut correction_attempted = false;
-        let mut correction_applied = false;
+        // Bounded, chunked, slot-ID-keyed corrections when cross-slot contamination is detected.
+        // Every chunk is strictly bounded by `synth_chunk_size`, validated independently per slot,
+        // accounted in cumulative budgets, and checkpointed so resume skips completed chunks.
+        let mut correction_attempted = !attempted_correction_slot_ids.is_empty();
+        let mut correction_applied = !completed_corrected_slots.is_empty();
         let initial_mismatches =
             detect_cross_slot_mismatches(&synthesis_plan, &synth_out.implementation_bullets);
         if !initial_mismatches.is_empty() {
-            let affected_indices: Vec<usize> = initial_mismatches
-                .iter()
-                .map(|m| m.slot_index)
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            let (fix_sys, fix_user) =
-                build_slot_correction_prompt(&synthesis_plan, &initial_mismatches, &synth_out);
-            let est_fix_in = estimator.estimate_text(&fix_sys) + estimator.estimate_text(&fix_user);
-            let fix_out_cap = prelim
-                .reserved_output_tokens
-                .min(op_output_cap.saturating_sub(total_out_tokens));
-            let fix_needed_ctx = est_fix_in
-                .saturating_add(fix_out_cap)
-                .saturating_add(prelim.safety_margin_tokens);
-            let snap_ok = self
-                .git
-                .compute_fingerprint(&snapshot.repo_root)
-                .is_ok_and(|f| f.as_str() == snap_fp);
-            let budget_ok = snap_ok
-                && !op_cancel.is_cancelled()
-                && total_elapsed(overall_start) < eff_limits.max_operation_deadline
-                && requests_executed < eff_limits.max_requests_per_operation
-                && total_in_tokens.saturating_add(est_fix_in) <= op_input_cap
-                && fix_needed_ctx <= synth_policy_ceiling
-                && fix_out_cap >= 64;
-            if budget_ok {
+            let pending_mismatches: Vec<crate::hierarchical::model::CrossSlotMismatch> =
+                initial_mismatches
+                    .into_iter()
+                    .filter(|m| {
+                        synthesis_plan.slots.get(m.slot_index).is_some_and(|s| {
+                            !attempted_correction_slot_ids.contains(&s.effective_slot_id())
+                        })
+                    })
+                    .collect();
+            for (c_idx, chunk) in pending_mismatches.chunks(synth_chunk_size).enumerate() {
+                let chunk_ids: Vec<String> = chunk
+                    .iter()
+                    .filter_map(|m| synthesis_plan.slots.get(m.slot_index))
+                    .map(crate::hierarchical::model::SynthesisSlot::effective_slot_id)
+                    .collect();
+                if chunk_ids.is_empty() {
+                    continue;
+                }
+                let (fix_sys, fix_user) =
+                    build_slot_id_correction_prompt(&synthesis_plan, chunk, &synth_out);
+                let est_fix_in =
+                    estimator.estimate_text(&fix_sys) + estimator.estimate_text(&fix_user);
+                let fix_out_cap = prelim
+                    .reserved_output_tokens
+                    .min(op_output_cap.saturating_sub(total_out_tokens));
+                let fix_needed_ctx = est_fix_in
+                    .saturating_add(fix_out_cap)
+                    .saturating_add(prelim.safety_margin_tokens);
+                let snap_ok = self
+                    .git
+                    .compute_fingerprint(&snapshot.repo_root)
+                    .is_ok_and(|f| f.as_str() == snap_fp);
+                let budget_ok = snap_ok
+                    && !op_cancel.is_cancelled()
+                    && total_elapsed(overall_start) < eff_limits.max_operation_deadline
+                    && requests_executed < eff_request_cap
+                    && total_in_tokens.saturating_add(est_fix_in) <= op_input_cap
+                    && fix_needed_ctx <= synth_policy_ceiling
+                    && fix_out_cap >= 64;
+                if !budget_ok {
+                    push_unique_warning(
+                        &mut warnings,
+                        &mut seen_warnings,
+                        format!(
+                            "cross-slot anchor mismatch detected, but operation budget/state prevented correction retry (chunk #{c_idx}); preserving original bullets"
+                        ),
+                    );
+                    break;
+                }
                 correction_attempted = true;
-                let fix_schema = build_slot_correction_schema(&affected_indices);
+                let fix_schema = build_slot_id_correction_schema(&chunk_ids);
                 let fix_ctx = fix_needed_ctx
                     .div_ceil(1024)
                     .saturating_mul(1024)
@@ -2250,7 +2962,7 @@ where
                     &fix_req,
                     &op_cancel,
                     eff_limits.max_request_deadline,
-                    "synthesis correction",
+                    &format!("synthesis correction #{c_idx}"),
                 )
                 .await
                 {
@@ -2262,84 +2974,148 @@ where
                             total_in_tokens.saturating_add(f_in.unwrap_or(est_fix_in));
                         total_out_tokens = total_out_tokens.saturating_add(f_out.unwrap_or(0));
                         stage_timings.push(StageTimingRecord {
-                            stage_label: "synthesis_correction".to_string(),
+                            stage_label: format!("synth_corr#{c_idx}"),
                             unit_id: None,
                             batch_id: None,
                             input_tokens: f_in,
                             output_tokens: f_out,
                             elapsed_ms: fix_ms,
                         });
-                        if let Ok(fixes) =
-                            parse_slot_correction_fixes(&fix_resp.text, &affected_indices)
-                        {
-                            let mut candidate_bullets = synth_out.implementation_bullets.clone();
-                            for (idx, txt) in fixes {
-                                if let Some(b) = candidate_bullets.get_mut(idx) {
-                                    b.text = txt;
+                        match parse_slot_id_correction_results(&fix_resp.text, &chunk_ids) {
+                            Ok(fixes_by_id) => {
+                                // Validate each corrected slot independently; keep originals on failure.
+                                for m in chunk {
+                                    let Some(slot) = synthesis_plan.slots.get(m.slot_index) else {
+                                        continue;
+                                    };
+                                    let sid = slot.effective_slot_id();
+                                    if let Some(new_txt) = fixes_by_id.get(&sid) {
+                                        let mut cand_bullets =
+                                            synth_out.implementation_bullets.clone();
+                                        let before_mm = detect_cross_slot_mismatches(
+                                            &synthesis_plan,
+                                            &cand_bullets,
+                                        )
+                                        .len();
+                                        if let Some(b) = cand_bullets.get_mut(slot.slot_index) {
+                                            b.text = new_txt.clone();
+                                        }
+                                        let after_mm = detect_cross_slot_mismatches(
+                                            &synthesis_plan,
+                                            &cand_bullets,
+                                        )
+                                        .len();
+                                        let mut cand_out = synth_out.clone();
+                                        cand_out.implementation_bullets = cand_bullets;
+                                        let title_only = cand_out
+                                            .subject
+                                            .split_once(':')
+                                            .map(|(_, r)| r.trim().to_string())
+                                            .unwrap_or_else(|| cand_out.subject.clone());
+                                        cand_out.quality_warnings =
+                                            compute_synthesis_quality_warnings(
+                                                &cand_out.subject,
+                                                &title_only,
+                                                &cand_out.overview,
+                                                &synthesis_plan,
+                                                &cand_out.implementation_bullets,
+                                                &req.convention_rules,
+                                            );
+                                        if after_mm < before_mm
+                                            && is_strict_non_regression(
+                                                &synth_out,
+                                                &cand_out,
+                                                &validation_pkg,
+                                                &synth_catalog,
+                                                resolved_scope.scope.as_deref(),
+                                                &req.convention_rules,
+                                                req.options.message_style,
+                                            )
+                                        {
+                                            synth_out = cand_out;
+                                            completed_corrected_slots
+                                                .insert(sid.clone(), new_txt.clone());
+                                            correction_applied = true;
+                                        }
+                                    }
+                                    attempted_correction_slot_ids.insert(sid);
                                 }
                             }
-                            let new_mismatches =
-                                detect_cross_slot_mismatches(&synthesis_plan, &candidate_bullets);
-                            let mut candidate_out = synth_out.clone();
-                            candidate_out.implementation_bullets = candidate_bullets;
-                            let title_only = candidate_out
-                                .subject
-                                .split_once(':')
-                                .map(|(_, r)| r.trim().to_string())
-                                .unwrap_or_else(|| candidate_out.subject.clone());
-                            candidate_out.quality_warnings = compute_synthesis_quality_warnings(
-                                &candidate_out.subject,
-                                &title_only,
-                                &candidate_out.overview,
-                                &synthesis_plan,
-                                &candidate_out.implementation_bullets,
-                                &req.convention_rules,
-                            );
-                            if new_mismatches.len() < initial_mismatches.len()
-                                && is_strict_non_regression(
-                                    &synth_out,
-                                    &candidate_out,
-                                    &validation_pkg,
-                                    &synth_catalog,
-                                    resolved_scope.scope.as_deref(),
-                                    &req.convention_rules,
-                                    req.options.message_style,
-                                )
-                            {
-                                synth_out = candidate_out;
-                                correction_applied = true;
-                            } else {
+                            Err(err) => {
                                 push_unique_warning(
                                     &mut warnings,
                                     &mut seen_warnings,
-                                    "bounded synthesis correction did not safely reduce cross-slot mismatches; keeping original candidate".to_string(),
+                                    format!(
+                                        "bounded synthesis correction #{c_idx} invalid ({err}); keeping original bullets"
+                                    ),
                                 );
+                                for sid in &chunk_ids {
+                                    attempted_correction_slot_ids.insert(sid.clone());
+                                }
                             }
-                        } else {
-                            push_unique_warning(
-                                &mut warnings,
-                                &mut seen_warnings,
-                                "bounded synthesis correction returned invalid JSON; keeping original candidate".to_string(),
-                            );
                         }
+                        if let Some(cp) = cp_record.as_mut() {
+                            cp.execution_metadata.completed_corrected_slots =
+                                completed_corrected_slots.clone();
+                            cp.execution_metadata.attempted_correction_slot_ids =
+                                attempted_correction_slot_ids.clone();
+                        }
+                        tracker.sync(&mut coverage, &unit_plan, &batch_plan, &completed_summaries);
+                        let _ = persist_checkpoint(
+                            self.checkpoints.as_ref(),
+                            &mut cp_record,
+                            &completed_summaries,
+                            &completed_usage,
+                            &coverage,
+                            total_in_tokens,
+                            total_out_tokens,
+                            requests_executed,
+                            total_elapsed(overall_start).as_millis() as u64,
+                            Some(unit_plan.units.len()),
+                            CheckpointStatus::Paused,
+                            true,
+                            Some("CorrectionInProgress"),
+                            None,
+                            now,
+                        );
                     }
                     Err(err) => {
                         push_unique_warning(
                             &mut warnings,
                             &mut seen_warnings,
                             format!(
-                                "bounded synthesis correction failed ({}); keeping original candidate",
+                                "bounded synthesis correction #{c_idx} failed ({}); keeping original bullets (checkpoint retained for resume)",
                                 err.message
                             ),
                         );
+                        // Do NOT mark attempted on transient provider failure so resume can retry.
+                        if let Some(cp) = cp_record.as_mut() {
+                            cp.execution_metadata.completed_corrected_slots =
+                                completed_corrected_slots.clone();
+                            cp.execution_metadata.attempted_correction_slot_ids =
+                                attempted_correction_slot_ids.clone();
+                        }
+                        tracker.sync(&mut coverage, &unit_plan, &batch_plan, &completed_summaries);
+                        let _ = persist_checkpoint(
+                            self.checkpoints.as_ref(),
+                            &mut cp_record,
+                            &completed_summaries,
+                            &completed_usage,
+                            &coverage,
+                            total_in_tokens,
+                            total_out_tokens,
+                            requests_executed,
+                            total_elapsed(overall_start).as_millis() as u64,
+                            Some(unit_plan.units.len()),
+                            CheckpointStatus::Interrupted,
+                            false,
+                            Some("ExecutionFailure"),
+                            Some(&err.message),
+                            now,
+                        );
+                        break;
                     }
                 }
-            } else {
-                push_unique_warning(
-                    &mut warnings,
-                    &mut seen_warnings,
-                    "cross-slot anchor mismatch detected, but operation budget/state prevented correction retry".to_string(),
-                );
             }
         } else {
             // Prefer targeted subject-only correction when subject defects appear
@@ -2692,8 +3468,8 @@ where
             validation,
             provider_model_id: req.model_id.clone(),
             stage_id: ordered_summaries.len(),
-            usage: synth_resp.usage,
-            metrics: synth_resp.metrics,
+            usage: synth_usage,
+            metrics: synth_metrics,
             is_duplicate_of: None,
             parent_candidate_id: None,
             revision_feedback: None,
@@ -2846,6 +3622,7 @@ where
             reused_units_from_checkpoint,
             newly_executed_units,
             current_pressure_level: Some(cur_pressure),
+            workload_approval_preview: None,
         }
     }
 }
@@ -2910,5 +3687,6 @@ fn early_result(e: EarlyReturn<'_>) -> HierarchicalExecutionResult {
         reused_units_from_checkpoint: e.reused_units,
         newly_executed_units: e.newly_executed_units,
         current_pressure_level: e.pressure,
+        workload_approval_preview: None,
     }
 }
