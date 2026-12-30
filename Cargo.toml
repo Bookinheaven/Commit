@@ -1,6 +1,6 @@
 [package]
 name = "commit"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Local-first, evidence-grounded AI Git commit assistant and human-approved Git workflow tool"
 license = "MIT"

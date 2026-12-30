@@ -44,6 +44,8 @@ flowchart LR
 2. **Preliminary policy → context compilation → model capability check → final policy** runs acyclically before inference.
 3. **Validation** separates hard errors (`Invalid`) from advisory warnings (`ValidWithWarnings`). Even `Valid` candidates require human review before committing.
 
+For architecture navigation, submodule ownership, execution flows, and test targets, see [MODULE_MAP.md](MODULE_MAP.md).
+
 ---
 
 ## Requirements
@@ -71,7 +73,7 @@ ollama pull qwen2.5-coder:3b
 
 ## Installation
 
-### Release installers (recommended once `v0.2.0` is published)
+### Release installers (recommended once `v0.2.1` is published)
 
 Both scripts download the matching GitHub Release archive, verify its `.sha256` checksum, and install without administrator privileges.
 
@@ -84,8 +86,8 @@ curl -fsSL https://raw.githubusercontent.com/Bookinheaven/Commit/main/install.sh
 Pin a specific release or install from a downloaded archive:
 
 ```bash
-./install.sh --version v0.2.0
-./install.sh --archive commit-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
+./install.sh --version v0.2.1
+./install.sh --archive commit-v0.2.1-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 **Windows (`x86_64-pc-windows-msvc`, PowerShell):**
@@ -97,20 +99,20 @@ irm https://raw.githubusercontent.com/Bookinheaven/Commit/main/install.ps1 | iex
 Or run locally with options:
 
 ```powershell
-.\install.ps1 -Version v0.2.0
-.\install.ps1 -Archive .\commit-v0.2.0-x86_64-pc-windows-msvc.zip
+.\install.ps1 -Version v0.2.1
+.\install.ps1 -Archive .\commit-v0.2.1-x86_64-pc-windows-msvc.zip
 ```
 
-### Prebuilt release archives (`v0.2.0`)
+### Prebuilt release archives (`v0.2.1`)
 
 Download the archive for your platform plus its `.sha256` checksum from [GitHub Releases](https://github.com/Bookinheaven/Commit/releases).
 
 **Linux (`x86_64-unknown-linux-gnu`):**
 
 ```bash
-tar -xzf commit-v0.2.0-x86_64-unknown-linux-gnu.tar.gz
+tar -xzf commit-v0.2.1-x86_64-unknown-linux-gnu.tar.gz
 mkdir -p ~/.local/bin
-install -m 0755 commit-v0.2.0-x86_64-unknown-linux-gnu/commit ~/.local/bin/commit
+install -m 0755 commit-v0.2.1-x86_64-unknown-linux-gnu/commit ~/.local/bin/commit
 export PATH="$HOME/.local/bin:$PATH"
 commit --version
 ```
@@ -118,9 +120,9 @@ commit --version
 **Windows (`x86_64-pc-windows-msvc`, PowerShell):**
 
 ```powershell
-Expand-Archive -Path .\commit-v0.2.0-x86_64-pc-windows-msvc.zip -DestinationPath .\commit-v0.2.0
+Expand-Archive -Path .\commit-v0.2.1-x86_64-pc-windows-msvc.zip -DestinationPath .\commit-v0.2.1
 New-Item -ItemType Directory -Force -Path "$env:LOCALAPPDATA\Programs\Commit" | Out-Null
-Copy-Item .\commit-v0.2.0\commit.exe "$env:LOCALAPPDATA\Programs\Commit\commit.exe" -Force
+Copy-Item .\commit-v0.2.1\commit.exe "$env:LOCALAPPDATA\Programs\Commit\commit.exe" -Force
 # Add "$env:LOCALAPPDATA\Programs\Commit" to your User PATH, then restart PowerShell:
 commit.exe --version
 ```
@@ -336,12 +338,12 @@ commit config show --format json
 
 ## Supported Platforms
 
-| Platform / Target | Archive | Status for `v0.2.0` |
+| Platform / Target | Archive | Status for `v0.2.1` |
 |---|---|---|
 | **Linux `x86_64` (`x86_64-unknown-linux-gnu`)** | `.tar.gz` | Verified locally (build, tests, release archive, checksum, smoke tests) |
 | **Windows `x86_64` (`x86_64-pc-windows-msvc`)** | `.zip` (`commit.exe`) | Native `windows-latest` CI/release workflow configured; awaiting first CI run verification |
 
-*ARM64 and macOS release targets are not included in `v0.2.0`.*
+*ARM64 and macOS release targets are not included in `v0.2.1`.*
 
 ## Troubleshooting
 

@@ -5,6 +5,24 @@ All notable changes to **Commit** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-26
+
+Quality-regression and pre-release correctness patch for the Rust-native CLI.
+
+### Fixed
+- **Commit-message quality parity with legacy Python `v0.1.0`:**
+  - Lowered default generation temperature from `0.2` to `0.1` for more deterministic, grounded output.
+  - Omitted raw `-` diff bodies, AST symbols, and imports for deleted regular files when 6 or more regular files are deleted (keeping deletion counts and paths in `STAGED MANIFEST` / `DELETE-ONLY` summaries), removed raw snapshot fingerprint / HEAD OID / blob OID noise, explicitly marked renames with `RENAMED from <old>`, and emitted `COVERAGE & OMISSIONS` only when evidence is partial or omitted.
+  - Refined Detailed-mode prompt rules (imperative lowercase title, commit-type guide, rename/deletion fidelity, strict `footers: []`), removed contradictory `scope` and anchoring example strings from `example_json`, aligned bullet-count instructions consistently to `1-4` across system prompt, user prompt, and JSON schema, and trimmed summary-only manifest/AST IDs when catalogs exceed 24 entries.
+- **Context-window estimation and overflow safety:**
+  - Switched `compute_requested_context_window()` and `estimate_prompt_envelope_tokens()` consistently to a conservative `3` chars/token heuristic so code/diff-heavy prompts do not silently exceed `num_ctx` and get truncated mid-prompt.
+  - Replaced silent clamping on context overflow with explicit `SupervisorError::RequestBuildFailed` errors whenever the required context window exceeds either the model's reported capacity or `HARD_MAX_CONTEXT_TOKENS` (`16_384`), recommending `--strategy hierarchical` or reducing staged changes.
+- **Renderer section-count accuracy:**
+  - Updated `DIRECT DIFF EVIDENCE`, `CHANGED SYMBOLS`, and `IMPORTS` headers to report actual rendered counts alongside selected/total counts whenever deleted regular files are omitted from rendered bodies, without altering `package.stats` or `EvidenceCatalog`.
+- **Validator accuracy and breaking-footer quality gate:**
+  - Fixed bullet-list parsing so `in_bullet` resets at every paragraph boundary and blank line (preventing trailing prose paragraphs from merging into the preceding bullet) while preserving wrapped bullet continuation joining.
+  - Detected duplicate overview text in both `BREAKING CHANGE` and `BREAKING-CHANGE` footers (even when no bullets are present) and added `breaking_footer_repeats_overview` to `QUALITY_GATE_BLOCKING_WARNING_CODES` while keeping genuine breaking-change review and formatting warnings advisory.
+
 ## [0.2.0] - 2026-12-24
 
 First Rust-native release of **Commit** (pre-1.0), succeeding the legacy Python `v0.1.0` release.
