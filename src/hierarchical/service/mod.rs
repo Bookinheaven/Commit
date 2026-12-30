@@ -526,7 +526,9 @@ where
             crate::hierarchical::partition::build_analysis_batches(&unit_plan, per_batch_cap);
         coverage.batch_count = batch_plan.len();
         let required_unit_count = unit_plan.units.len();
-        let eff_request_cap = if batch_plan.len() > 1 {
+        let eff_request_cap = if !eff_limits.enforce_cumulative_limits {
+            usize::MAX
+        } else if batch_plan.len() > 1 {
             hard_total_cap.saturating_add(1)
         } else {
             eff_limits
@@ -539,14 +541,18 @@ where
             est_total_diff_tokens,
             Some(prelim.max_estimated_input_tokens),
         );
-        let exceeds_hard_cap =
-            required_unit_count > hard_total_cap || batch_plan.len() > hard_max_batches;
+        // Only enforce cumulative rejections when the user explicitly configured a finite
+        // operational budget (`Extended`/`Custom` or `enforce_cumulative_limits = true`).
+        let exceeds_hard_cap = eff_limits.enforce_cumulative_limits
+            && (required_unit_count > hard_total_cap || batch_plan.len() > hard_max_batches);
         // On fresh execution, refuse predictably over-budget workloads BEFORE making any provider call.
         // On resume, allow checkpoint loading so runtime enforces exact remaining budget against saved usage.
-        let exceeds_input_tokens =
-            !resume_strict && est.total_input_tokens > eff_limits.max_operation_input_tokens;
-        let exceeds_output_tokens =
-            !resume_strict && est.total_output_tokens > eff_limits.max_operation_output_tokens;
+        let exceeds_input_tokens = eff_limits.enforce_cumulative_limits
+            && !resume_strict
+            && est.total_input_tokens > eff_limits.max_operation_input_tokens;
+        let exceeds_output_tokens = eff_limits.enforce_cumulative_limits
+            && !resume_strict
+            && est.total_output_tokens > eff_limits.max_operation_output_tokens;
         if exceeds_hard_cap || exceeds_input_tokens || exceeds_output_tokens {
             let limiting_reason = if exceeds_hard_cap {
                 "hard_unit_limit"
@@ -807,18 +813,67 @@ where
             push_unique_warning(&mut warnings, &mut seen_warnings, w);
         }
         let mut cur_pressure = prelim.pressure_level;
-        let mut op_input_cap = eff_limits
-            .max_operation_input_tokens
-            .min(req.limits.max_operation_input_tokens);
-        let mut op_output_cap = eff_limits
-            .max_operation_output_tokens
-            .min(req.limits.max_operation_output_tokens);
-        if let Some(env) = &loaded.approved_envelope {
-            op_input_cap = op_input_cap.min(env.max_input_tokens);
-            op_output_cap = op_output_cap.min(env.max_output_tokens);
-        }
-        let orig_in_cap = req.limits.max_operation_input_tokens;
-        let orig_out_cap = req.limits.max_operation_output_tokens;
+        // Preserve any explicit user-configured cumulative budget (including legacy checkpoints
+        // like `op-1798630820303` that saved an `Extended`/`Custom` envelope). Default adaptive
+        // runs impose NO arbitrary cumulative token, unit, batch, request, or wall cutoff.
+        let enforce_cumulative_caps = eff_limits.enforce_cumulative_limits
+            || loaded
+                .approved_envelope
+                .as_ref()
+                .is_some_and(|e| e.mode.enforces_cumulative_limits());
+        let mut op_input_cap = if enforce_cumulative_caps {
+            let mut c = eff_limits
+                .max_operation_input_tokens
+                .min(req.limits.max_operation_input_tokens);
+            if let Some(env) = &loaded.approved_envelope {
+                c = c.min(env.max_input_tokens);
+            }
+            c
+        } else {
+            u64::MAX
+        };
+        let mut op_output_cap = if enforce_cumulative_caps {
+            let mut c = eff_limits
+                .max_operation_output_tokens
+                .min(req.limits.max_operation_output_tokens);
+            if let Some(env) = &loaded.approved_envelope {
+                c = c.min(env.max_output_tokens);
+            }
+            c
+        } else {
+            u64::MAX
+        };
+        let orig_in_cap = if enforce_cumulative_caps {
+            req.limits.max_operation_input_tokens
+        } else {
+            u64::MAX
+        };
+        let orig_out_cap = if enforce_cumulative_caps {
+            req.limits.max_operation_output_tokens
+        } else {
+            u64::MAX
+        };
+        let eff_op_deadline = if enforce_cumulative_caps {
+            let mut d = eff_limits.max_operation_deadline;
+            if let Some(env) = &loaded.approved_envelope {
+                d = d.min(std::time::Duration::from_secs(env.max_duration_secs));
+            }
+            d
+        } else {
+            std::time::Duration::from_secs(365 * 86_400)
+        };
+        let eff_request_cap = if enforce_cumulative_caps {
+            let mut r = eff_request_cap;
+            if let Some(env) = &loaded.approved_envelope {
+                r = r.min(env.max_requests);
+            }
+            r
+        } else {
+            usize::MAX
+        };
+        let rem_opt = |cap: u64, used: u64| -> Option<u64> {
+            enforce_cumulative_caps.then(|| cap.saturating_sub(used))
+        };
 
         // Immediately sync accurate progress from any restored checkpoint summaries.
         tracker.sync(&mut coverage, &unit_plan, &batch_plan, &completed_summaries);
@@ -890,7 +945,7 @@ where
                 }
 
                 // Operation deadline & request budget enforcement.
-                if total_elapsed(overall_start) >= eff_limits.max_operation_deadline {
+                if enforce_cumulative_caps && total_elapsed(overall_start) >= eff_op_deadline {
                     let retained = {
                         tracker.interrupted_unit_ids.insert(unit.unit_id);
                         tracker.paused_batch_id = Some(cur_batch_id);
@@ -943,7 +998,7 @@ where
                         pressure: Some(cur_pressure),
                     });
                 }
-                if requests_executed >= eff_request_cap {
+                if enforce_cumulative_caps && requests_executed >= eff_request_cap {
                     let retained = {
                         tracker.paused_batch_id = Some(cur_batch_id);
                         tracker.sync(&mut coverage, &unit_plan, &batch_plan, &completed_summaries);
@@ -1184,8 +1239,10 @@ where
                 }
                 cur_pressure = rt_prelim.pressure_level;
                 let (eff_cur, cur_msg) = req.limits.adjust_for_pressure(cur_pressure);
-                op_input_cap = eff_cur.max_operation_input_tokens.min(orig_in_cap);
-                op_output_cap = eff_cur.max_operation_output_tokens.min(orig_out_cap);
+                if enforce_cumulative_caps {
+                    op_input_cap = eff_cur.max_operation_input_tokens.min(orig_in_cap);
+                    op_output_cap = eff_cur.max_operation_output_tokens.min(orig_out_cap);
+                }
                 if let Some(m) = cur_msg {
                     push_unique_warning(&mut warnings, &mut seen_warnings, m);
                 }
@@ -1297,7 +1354,7 @@ where
                     estimator.estimate_text(&sys_msg) + estimator.estimate_text(&user_msg);
                 let need_in = total_in_tokens.saturating_add(est_req_in);
                 let need_out = total_out_tokens.saturating_add(eff_limits.per_unit_output_tokens);
-                if need_in > op_input_cap || need_out > op_output_cap {
+                if enforce_cumulative_caps && (need_in > op_input_cap || need_out > op_output_cap) {
                     let is_temp_pressure = (op_input_cap < orig_in_cap
                         || op_output_cap < orig_out_cap)
                         && need_in <= orig_in_cap
@@ -1473,7 +1530,11 @@ where
                             "cancelled during group analysis",
                         ))
                     }
-                    _ = tokio::time::sleep(eff_limits.max_operation_deadline.saturating_sub(total_elapsed(overall_start)).min(eff_limits.max_request_deadline)) => {
+                    _ = tokio::time::sleep(if enforce_cumulative_caps {
+                        eff_op_deadline.saturating_sub(total_elapsed(overall_start)).min(eff_limits.max_request_deadline)
+                    } else {
+                        eff_limits.max_request_deadline
+                    }) => {
                         stage_cancel.cancel();
                         Err(crate::provider::ProviderError::simple(
                             crate::provider::ProviderErrorKind::RequestTimeout,
@@ -2173,9 +2234,13 @@ where
             } else {
                 0
             };
-        let eff_request_cap = eff_request_cap
-            .saturating_add(extra_synth_reqs)
-            .saturating_add(extra_corr_reqs);
+        let eff_request_cap = if enforce_cumulative_caps {
+            eff_request_cap
+                .saturating_add(extra_synth_reqs)
+                .saturating_add(extra_corr_reqs)
+        } else {
+            usize::MAX
+        };
 
         if use_multistage_synth {
             // Stage A: bounded slot-ID-keyed chunks (model-aware: 4 for <=4B, up to 8 for larger).
@@ -2192,9 +2257,13 @@ where
                 }
                 let (g_sys, g_user) = build_group_synthesis_prompt(chunk);
                 let est_g_in = estimator.estimate_text(&g_sys) + estimator.estimate_text(&g_user);
-                let g_out_cap = prelim
-                    .reserved_output_tokens
-                    .min(op_output_cap.saturating_sub(total_out_tokens));
+                let g_out_cap = if enforce_cumulative_caps {
+                    prelim
+                        .reserved_output_tokens
+                        .min(op_output_cap.saturating_sub(total_out_tokens))
+                } else {
+                    prelim.reserved_output_tokens
+                };
                 let g_policy_ceiling = prelim
                     .max_estimated_input_tokens
                     .saturating_add(g_out_cap)
@@ -2204,11 +2273,12 @@ where
                     .saturating_add(g_out_cap)
                     .saturating_add(prelim.safety_margin_tokens);
                 let g_elapsed = total_elapsed(overall_start);
-                if total_in_tokens.saturating_add(est_g_in) > op_input_cap
+                if (enforce_cumulative_caps
+                    && (total_in_tokens.saturating_add(est_g_in) > op_input_cap
+                        || requests_executed >= eff_request_cap
+                        || g_elapsed >= eff_op_deadline))
                     || g_out_cap < MIN_SYNTH_OUTPUT_TOKENS
                     || g_needed_ctx > g_policy_ceiling
-                    || requests_executed >= eff_request_cap
-                    || g_elapsed >= eff_limits.max_operation_deadline
                 {
                     let reason = format!(
                         "bounded group synthesis #{g_idx} halted safely (used_in={total_in_tokens}/{op_input_cap}, used_out={total_out_tokens}/{op_output_cap}, reqs={requests_executed}/{eff_request_cap}, elapsed={}s/{}s)",
@@ -2263,10 +2333,13 @@ where
                         pressure: Some(cur_pressure),
                     });
                 }
-                let g_deadline = eff_limits
-                    .max_operation_deadline
-                    .saturating_sub(g_elapsed)
-                    .min(eff_limits.max_request_deadline);
+                let g_deadline = if enforce_cumulative_caps {
+                    eff_op_deadline
+                        .saturating_sub(g_elapsed)
+                        .min(eff_limits.max_request_deadline)
+                } else {
+                    eff_limits.max_request_deadline
+                };
                 let g_ctx = g_needed_ctx
                     .div_ceil(1024)
                     .saturating_mul(1024)
@@ -2468,9 +2541,13 @@ where
         };
         let est_synth_in =
             estimator.estimate_text(&synth_sys) + estimator.estimate_text(&synth_user);
-        let synth_output_cap = prelim
-            .reserved_output_tokens
-            .min(op_output_cap.saturating_sub(total_out_tokens));
+        let synth_output_cap = if enforce_cumulative_caps {
+            prelim
+                .reserved_output_tokens
+                .min(op_output_cap.saturating_sub(total_out_tokens))
+        } else {
+            prelim.reserved_output_tokens
+        };
         let synth_policy_ceiling = prelim
             .max_estimated_input_tokens
             .saturating_add(synth_output_cap)
@@ -2482,7 +2559,7 @@ where
         let synth_need_in = total_in_tokens.saturating_add(est_synth_in);
         let synth_need_out = total_out_tokens.saturating_add(MIN_SYNTH_OUTPUT_TOKENS);
         let synth_elapsed = total_elapsed(overall_start);
-        if synth_elapsed >= eff_limits.max_operation_deadline {
+        if enforce_cumulative_caps && synth_elapsed >= eff_op_deadline {
             tracker.sync(&mut coverage, &unit_plan, &batch_plan, &completed_summaries);
             let reason = format!(
                 "operation deadline exceeded before final synthesis ({}s elapsed >= {}s limit)",
@@ -2534,14 +2611,17 @@ where
                 pressure: Some(cur_pressure),
             });
         }
-        let synth_req_deadline = eff_limits
-            .max_operation_deadline
-            .saturating_sub(synth_elapsed)
-            .min(eff_limits.max_request_deadline);
-        if synth_need_in > op_input_cap
+        let synth_req_deadline = if enforce_cumulative_caps {
+            eff_op_deadline
+                .saturating_sub(synth_elapsed)
+                .min(eff_limits.max_request_deadline)
+        } else {
+            eff_limits.max_request_deadline
+        };
+        if (enforce_cumulative_caps
+            && (synth_need_in > op_input_cap || requests_executed >= eff_request_cap))
             || synth_output_cap < MIN_SYNTH_OUTPUT_TOKENS
             || synth_needed_ctx > synth_policy_ceiling
-            || requests_executed >= eff_request_cap
         {
             let is_temp_pressure = synth_needed_ctx <= synth_policy_ceiling
                 && requests_executed < eff_request_cap
@@ -2910,9 +2990,13 @@ where
                     build_slot_id_correction_prompt(&synthesis_plan, chunk, &synth_out);
                 let est_fix_in =
                     estimator.estimate_text(&fix_sys) + estimator.estimate_text(&fix_user);
-                let fix_out_cap = prelim
-                    .reserved_output_tokens
-                    .min(op_output_cap.saturating_sub(total_out_tokens));
+                let fix_out_cap = if enforce_cumulative_caps {
+                    prelim
+                        .reserved_output_tokens
+                        .min(op_output_cap.saturating_sub(total_out_tokens))
+                } else {
+                    prelim.reserved_output_tokens
+                };
                 let fix_needed_ctx = est_fix_in
                     .saturating_add(fix_out_cap)
                     .saturating_add(prelim.safety_margin_tokens);
@@ -2922,9 +3006,10 @@ where
                     .is_ok_and(|f| f.as_str() == snap_fp);
                 let budget_ok = snap_ok
                     && !op_cancel.is_cancelled()
-                    && total_elapsed(overall_start) < eff_limits.max_operation_deadline
-                    && requests_executed < eff_request_cap
-                    && total_in_tokens.saturating_add(est_fix_in) <= op_input_cap
+                    && (!enforce_cumulative_caps
+                        || (total_elapsed(overall_start) < eff_op_deadline
+                            && requests_executed < eff_request_cap
+                            && total_in_tokens.saturating_add(est_fix_in) <= op_input_cap))
                     && fix_needed_ctx <= synth_policy_ceiling
                     && fix_out_cap >= 64;
                 if !budget_ok {
@@ -3135,9 +3220,13 @@ where
                     );
                 let est_subj_in =
                     estimator.estimate_text(&subj_sys) + estimator.estimate_text(&subj_user);
-                let subj_out_cap = 96u64
-                    .min(prelim.reserved_output_tokens)
-                    .min(op_output_cap.saturating_sub(total_out_tokens));
+                let subj_out_cap = if enforce_cumulative_caps {
+                    96u64
+                        .min(prelim.reserved_output_tokens)
+                        .min(op_output_cap.saturating_sub(total_out_tokens))
+                } else {
+                    96u64.min(prelim.reserved_output_tokens)
+                };
                 let subj_needed_ctx = est_subj_in
                     .saturating_add(subj_out_cap)
                     .saturating_add(prelim.safety_margin_tokens);
@@ -3147,9 +3236,10 @@ where
                     .is_ok_and(|f| f.as_str() == snap_fp);
                 let budget_ok = snap_ok
                     && !op_cancel.is_cancelled()
-                    && total_elapsed(overall_start) < eff_limits.max_operation_deadline
-                    && requests_executed < eff_limits.max_requests_per_operation
-                    && total_in_tokens.saturating_add(est_subj_in) <= op_input_cap
+                    && (!enforce_cumulative_caps
+                        || (total_elapsed(overall_start) < eff_op_deadline
+                            && requests_executed < eff_limits.max_requests_per_operation
+                            && total_in_tokens.saturating_add(est_subj_in) <= op_input_cap))
                     && subj_needed_ctx <= synth_policy_ceiling
                     && subj_out_cap >= 32;
                 if budget_ok {
@@ -3274,9 +3364,13 @@ where
                     );
                     let est_rev_in =
                         estimator.estimate_text(&rev_sys) + estimator.estimate_text(&rev_user);
-                    let rev_out_cap = prelim
-                        .reserved_output_tokens
-                        .min(op_output_cap.saturating_sub(total_out_tokens));
+                    let rev_out_cap = if enforce_cumulative_caps {
+                        prelim
+                            .reserved_output_tokens
+                            .min(op_output_cap.saturating_sub(total_out_tokens))
+                    } else {
+                        prelim.reserved_output_tokens
+                    };
                     let rev_needed_ctx = est_rev_in
                         .saturating_add(rev_out_cap)
                         .saturating_add(prelim.safety_margin_tokens);
@@ -3286,9 +3380,10 @@ where
                         .is_ok_and(|f| f.as_str() == snap_fp);
                     let budget_ok = snap_ok
                         && !op_cancel.is_cancelled()
-                        && total_elapsed(overall_start) < eff_limits.max_operation_deadline
-                        && requests_executed < eff_limits.max_requests_per_operation
-                        && total_in_tokens.saturating_add(est_rev_in) <= op_input_cap
+                        && (!enforce_cumulative_caps
+                            || (total_elapsed(overall_start) < eff_op_deadline
+                                && requests_executed < eff_limits.max_requests_per_operation
+                                && total_in_tokens.saturating_add(est_rev_in) <= op_input_cap))
                         && rev_needed_ctx <= synth_policy_ceiling
                         && rev_out_cap >= MIN_SYNTH_OUTPUT_TOKENS;
                     if budget_ok {
@@ -3617,8 +3712,8 @@ where
             synthesis_correction_applied: correction_applied,
             profile_recovery: None,
             interruption_classification: None,
-            remaining_input_token_budget: Some(op_input_cap.saturating_sub(total_in_tokens)),
-            remaining_output_token_budget: Some(op_output_cap.saturating_sub(total_out_tokens)),
+            remaining_input_token_budget: rem_opt(op_input_cap, total_in_tokens),
+            remaining_output_token_budget: rem_opt(op_output_cap, total_out_tokens),
             reused_units_from_checkpoint,
             newly_executed_units,
             current_pressure_level: Some(cur_pressure),

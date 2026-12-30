@@ -125,19 +125,19 @@ pub(crate) enum Commands {
         /// Explicitly pin a local model identifier.
         #[arg(long)]
         model: Option<String>,
-        /// Resource profile controlling analysis effort and budgets.
+        /// Resource profile controlling analysis depth and per-request effort (not max repo size).
         #[arg(long, value_enum)]
         profile: Option<ProfileArg>,
-        /// Workload policy controlling cumulative operation budgets (independent of profile).
+        /// Optional operational budget mode (`standard` = adaptive, no arbitrary cumulative limit; `extended`/`custom` = explicit finite session budgets).
         #[arg(long, value_enum)]
         workload: Option<WorkloadArg>,
-        /// Explicitly approve the finite Extended/Custom workload envelope for this run.
+        /// Explicitly approve an opt-in Extended/Custom finite session budget for this run.
         #[arg(long)]
         approve_extended_workload: bool,
-        /// Optional finite cumulative input-token cap for Extended/Custom workload modes.
+        /// Optional user-defined cumulative input-token budget (pauses safely when reached).
         #[arg(long)]
         max_workload_input_tokens: Option<u64>,
-        /// Optional finite cumulative output-token cap for Extended/Custom workload modes.
+        /// Optional user-defined cumulative output-token budget (pauses safely when reached).
         #[arg(long)]
         max_workload_output_tokens: Option<u64>,
         /// Optional finite operation deadline (seconds) for Extended/Custom workload modes.

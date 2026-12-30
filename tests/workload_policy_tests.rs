@@ -442,8 +442,10 @@ fn seventy_unit_237k_workload_rejected_under_standard_and_planned_under_extended
     let diff = parse_snapshot_diff(&snap).unwrap();
     let analysis = analyze_staged_changes(&SubprocessGitBackend, &snap, &diff);
 
-    // 1. Standard (Balanced) rejects and surfaces an explicit Extended approval preview.
+    // 1. Default adaptive `Standard` (Balanced) ACCEPTS 70 units / 237,228 tokens AND
+    //    even > 524,288 tokens / > 96 units without arbitrary cumulative rejection.
     let std_limits = HierarchicalBudgetLimits::for_profile(ResourceProfile::Balanced);
+    assert!(!std_limits.enforce_cumulative_limits);
     let plan = build_analysis_unit_plan(&snap, &diff, &analysis, &std_limits);
     assert_eq!(plan.units.len(), 70);
     let dry_std = build_dry_run_plan(
@@ -454,17 +456,19 @@ fn seventy_unit_237k_workload_rejected_under_standard_and_planned_under_extended
         237_228,
     );
     assert_eq!(dry_std.workload_mode, WorkloadMode::Standard);
-    assert!(!dry_std.known_omissions.is_empty());
-    let prev = dry_std
-        .approval_preview
-        .as_ref()
-        .expect("Standard rejection must attach an Extended approval preview");
-    assert_eq!(prev.requested_mode, WorkloadMode::Extended);
-    assert!(prev.requires_explicit_approval);
-    assert_eq!(prev.analysis_unit_count, 70);
-    assert_eq!(prev.generation_profile, ResourceProfile::Balanced);
+    assert!(
+        dry_std.known_omissions.is_empty(),
+        "default adaptive Standard must NOT reject finite workloads: {:?}",
+        dry_std.known_omissions
+    );
+    assert_eq!(
+        dry_std.workload_estimate.verdict,
+        commit::hierarchical::PreflightVerdict::Fits
+    );
+    assert!(dry_std.batch_count >= 6);
+    assert!(check_workload_fit(&std_limits, 143, 650_000, 40_000, None).is_ok());
 
-    // 2. Extended (Balanced) plans the exact 70-unit ~237,228-token workload across sequential batches.
+    // 2. Explicit user-configured `Extended` budget still validates & binds an explicit envelope.
     let ext = resolve_workload_limits(
         WorkloadMode::Extended,
         ResourceProfile::Balanced,
@@ -474,6 +478,7 @@ fn seventy_unit_237k_workload_rejected_under_standard_and_planned_under_extended
     .unwrap();
     let ext_limits =
         HierarchicalBudgetLimits::for_profile_and_workload(ResourceProfile::Balanced, &ext);
+    assert!(ext_limits.enforce_cumulative_limits);
     let dry_ext = build_dry_run_plan(
         &plan,
         &ext_limits,
@@ -494,6 +499,8 @@ fn seventy_unit_237k_workload_rejected_under_standard_and_planned_under_extended
         dry_ext.known_omissions
     );
     assert!(check_workload_fit(&ext_limits, 70, 237_228, 12_000, None).is_ok());
+    // Exceeding an explicit user-configured budget IS still strictly rejected.
+    assert!(check_workload_fit(&ext_limits, 70, 600_000, 12_000, None).is_err());
 
     // 3. High pressure shrinks per-batch size without collapsing sequential batching or raising budget.
     let (high_ext, _) = ext_limits.adjust_for_pressure(ResourcePressureLevel::High);
@@ -971,6 +978,91 @@ async fn user_cancel_saves_resumable_checkpoint_and_standard_resume_of_custom_is
     );
     assert_eq!(resumed_c.reused_units_from_checkpoint, 1);
     assert_eq!(resumed_c.newly_executed_units, 2);
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&cp_dir);
+}
+
+#[tokio::test]
+async fn default_standard_adaptive_execution_completes_above_former_65k_balanced_limit() {
+    let dir = init_multi_module_repo("wp_adaptive_runtime", 3, 20);
+    let cp_dir = make_temp_dir("wp_adaptive_runtime_cp");
+
+    // Provider reports 30,000 input tokens per call -> 3 units + synthesis = 120,000 input tokens
+    // (> former 65,536 Balanced cumulative limit). Under default adaptive Standard execution,
+    // all requests fit per-request context limits and the operation MUST complete cleanly with
+    // `remaining_input_token_budget == None`.
+    let prov = MockProvider::new("m-local", 30_000, 120);
+    let calls = prov.call_count.clone();
+    let svc = HierarchicalAnalysisService::new(
+        SubprocessGitBackend,
+        prov,
+        ResourceMonitor::new(MockProbe::normal()),
+        Some(CheckpointStore::new(&cp_dir)),
+    );
+    let limits = HierarchicalBudgetLimits::for_profile(ResourceProfile::Balanced);
+    assert!(!limits.enforce_cumulative_limits);
+    let req = HierarchicalAnalysisRequest {
+        operation_id: "op-adaptive-above-65k".to_string(),
+        model_id: "m-local".to_string(),
+        convention_rules: CommitConventionRules::default(),
+        options: GenerationOptions::default(),
+        limits,
+        policy_inputs: EffectivePolicyInputs::default(),
+    };
+    let res = svc
+        .execute(&dir, &req, &ExecutionControls::new(), fixed_time())
+        .await;
+    assert_eq!(
+        res.final_state,
+        OperationState::Completed,
+        "adaptive Standard must not reject >65,536 cumulative tokens: {:?}",
+        res.failure_message
+    );
+    assert!(
+        res.total_input_tokens > 65_536,
+        "expected >65,536 actual tokens consumed, got {}",
+        res.total_input_tokens
+    );
+    assert_eq!(res.remaining_input_token_budget, None);
+    assert_eq!(res.remaining_output_token_budget, None);
+    assert!(calls.load(Ordering::SeqCst) >= 4);
+
+    // Explicit user-configured finite budget (e.g. 50,000 input tokens) MUST still stop strictly
+    // before exceeding it without silently relaxing to adaptive execution.
+    let prov_cap = MockProvider::new("m-local", 30_000, 120);
+    let calls_cap = prov_cap.call_count.clone();
+    let svc_cap = HierarchicalAnalysisService::new(
+        SubprocessGitBackend,
+        prov_cap,
+        ResourceMonitor::new(MockProbe::normal()),
+        Some(CheckpointStore::new(&cp_dir)),
+    );
+    let mut capped = HierarchicalBudgetLimits::for_profile(ResourceProfile::Balanced);
+    capped.enforce_cumulative_limits = true;
+    capped.max_operation_input_tokens = 50_000;
+    let req_cap = HierarchicalAnalysisRequest {
+        operation_id: "op-explicit-cap-50k".to_string(),
+        model_id: "m-local".to_string(),
+        convention_rules: CommitConventionRules::default(),
+        options: GenerationOptions::default(),
+        limits: capped,
+        policy_inputs: EffectivePolicyInputs::default(),
+    };
+    let res_cap = svc_cap
+        .execute(&dir, &req_cap, &ExecutionControls::new(), fixed_time())
+        .await;
+    assert_eq!(res_cap.final_state, OperationState::Failed);
+    assert_eq!(
+        res_cap.failure_kind,
+        Some(ExecutionFailureKind::PolicyRejected)
+    );
+    assert!(res_cap.checkpoint_retained);
+    assert!(
+        calls_cap.load(Ordering::SeqCst) < 4,
+        "explicit 50k user cap must halt before completing all calls, got {}",
+        calls_cap.load(Ordering::SeqCst)
+    );
 
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&cp_dir);

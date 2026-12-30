@@ -608,7 +608,9 @@ pub fn estimate_hierarchical_workload_with_cap(
     let hard_batches = eff_limits.hard_max_batches();
     let needed_batches = unit_count.div_ceil(eff_limits.max_units_per_batch);
 
-    let (verdict, limiting_resource) = if unit_count > hard_units || needed_batches > hard_batches {
+    let (verdict, limiting_resource) = if !eff_limits.enforce_cumulative_limits {
+        (PreflightVerdict::Fits, None)
+    } else if unit_count > hard_units || needed_batches > hard_batches {
         (
             PreflightVerdict::ExceedsBudget,
             Some("hard_unit_limit".to_string()),
@@ -714,12 +716,14 @@ pub fn build_dry_run_plan(
         ),
     };
     let batch_count = batches.len();
-    let exceeds_input_tokens =
-        workload_estimate.total_input_tokens > eff_limits.max_operation_input_tokens;
-    let exceeds_output_tokens =
-        workload_estimate.total_output_tokens > eff_limits.max_operation_output_tokens;
-    let exceeds_hard_cap =
-        !is_halted_by_pressure && (unit_count > hard_total_cap || batch_count > hard_max_batches);
+    let enforce_caps = eff_limits.enforce_cumulative_limits;
+    let exceeds_input_tokens = enforce_caps
+        && workload_estimate.total_input_tokens > eff_limits.max_operation_input_tokens;
+    let exceeds_output_tokens = enforce_caps
+        && workload_estimate.total_output_tokens > eff_limits.max_operation_output_tokens;
+    let exceeds_hard_cap = enforce_caps
+        && !is_halted_by_pressure
+        && (unit_count > hard_total_cap || batch_count > hard_max_batches);
     let capped_units = match strategy {
         ProcessingStrategy::DirectSinglePass => 0,
         ProcessingStrategy::HierarchicalSequential => {
@@ -730,6 +734,14 @@ pub fn build_dry_run_plan(
                 warnings.push(format!(
                     "execution halted under {pressure:?} resource pressure (0 units/batch capacity)"
                 ));
+            } else if !enforce_caps {
+                if batch_count > 1 {
+                    warnings.push(format!(
+                        "adaptive sequential execution: {unit_count} unit(s) across {batch_count} batch(es) (max {per_batch_cap}/batch, est. {} in / {} out tokens; no arbitrary cumulative limit applied — every request fits model context under live thermal/memory protection)",
+                        workload_estimate.total_input_tokens,
+                        workload_estimate.total_output_tokens,
+                    ));
+                }
             } else if exceeds_input_tokens {
                 let (selected, omitted_units) = select_units_for_budget(unit_plan, hard_total_cap);
                 let omitted = omitted_units.len();
@@ -789,14 +801,18 @@ pub fn build_dry_run_plan(
             if workload_estimate.verdict == crate::hierarchical::model::PreflightVerdict::Uncertain
             {
                 warnings.push(format!(
-                    "preflight estimate is near profile ceiling ({}); actual provider usage may pause or stop execution",
+                    "preflight estimate is near configured budget ({}); actual provider usage may pause execution",
                     workload_estimate
                         .limiting_resource
                         .as_deref()
                         .unwrap_or("budget")
                 ));
             }
-            unit_count.min(hard_total_cap)
+            if enforce_caps {
+                unit_count.min(hard_total_cap)
+            } else {
+                unit_count
+            }
         }
     };
 
@@ -808,6 +824,8 @@ pub fn build_dry_run_plan(
     };
     let eff_max_requests = if is_halted_by_pressure {
         0
+    } else if !enforce_caps {
+        unit_count.saturating_add(synth_reqs)
     } else if batch_count > 1 {
         hard_total_cap.saturating_add(synth_reqs)
     } else {
@@ -818,7 +836,7 @@ pub fn build_dry_run_plan(
     let estimated_request_count = match strategy {
         ProcessingStrategy::DirectSinglePass => 1,
         ProcessingStrategy::HierarchicalSequential => {
-            if eff_limits.max_analysis_units == 0 || hard_total_cap == 0 {
+            if eff_limits.max_analysis_units == 0 || (enforce_caps && hard_total_cap == 0) {
                 0
             } else {
                 capped_units

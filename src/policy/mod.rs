@@ -14,7 +14,7 @@ pub use model::{
     PreliminaryPolicy, ResourcePressureLevel, ResourceProfile,
 };
 pub use workload::{
-    CustomWorkloadLimits, ExtendedWorkloadDefaults, ResolvedWorkloadLimits, WorkloadApproval,
-    WorkloadApprovalPreview, WorkloadEnvelope, WorkloadMode, WorkloadPolicyError,
+    CustomWorkloadLimits, ExtendedWorkloadDefaults, OperationalBudget, ResolvedWorkloadLimits,
+    WorkloadApproval, WorkloadApprovalPreview, WorkloadEnvelope, WorkloadMode, WorkloadPolicyError,
     WorkloadSafetyCeilings, resolve_workload_limits, validate_resolved_workload,
 };

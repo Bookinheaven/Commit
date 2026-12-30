@@ -485,8 +485,8 @@ fn sixty_four_file_change_preserves_accounting_and_balances_subsystems() {
     assert!(
         dry.warnings
             .iter()
-            .any(|w| w.contains("bounded multi-batch execution")),
-        "expected multi-batch execution warning, got {:?}",
+            .any(|w| w.contains("adaptive sequential execution")),
+        "expected adaptive multi-batch execution warning, got {:?}",
         dry.warnings
     );
 
@@ -507,17 +507,36 @@ fn sixty_four_file_change_preserves_accounting_and_balances_subsystems() {
         dry_high.max_batches > 1,
         "High pressure must not collapse sequential hard max_batches to 1"
     );
-    if dry_high.workload_estimate.total_input_tokens <= dry_high.estimated_total_input_budget
-        && dry_high.workload_estimate.total_output_tokens <= dry_high.estimated_total_output_budget
+    // Under default adaptive execution, High pressure still halves batch size (12 -> 6) without
+    // imposing an arbitrary cumulative token cutoff.
+    assert!(
+        dry_high.known_omissions.is_empty(),
+        "default adaptive High-pressure plan must not reject finite workloads: {:?}",
+        dry_high.known_omissions
+    );
+    // With explicit finite budget enforcement enabled, High pressure flags budget exhaustion.
+    let mut capped_limits = limits.clone();
+    capped_limits.enforce_cumulative_limits = true;
+    let dry_high_capped = build_dry_run_plan(
+        &plan,
+        &capped_limits,
+        ResourcePressureLevel::High,
+        6_144,
+        rendered.estimated_tokens,
+    );
+    if dry_high_capped.workload_estimate.total_input_tokens
+        <= dry_high_capped.estimated_total_input_budget
+        && dry_high_capped.workload_estimate.total_output_tokens
+            <= dry_high_capped.estimated_total_output_budget
     {
         assert!(
-            dry_high.known_omissions.is_empty(),
+            dry_high_capped.known_omissions.is_empty(),
             "expected zero omissions when workload fits within halved High-pressure token budget, got {:?}",
-            dry_high.known_omissions
+            dry_high_capped.known_omissions
         );
     } else {
         assert!(
-            !dry_high.known_omissions.is_empty(),
+            !dry_high_capped.known_omissions.is_empty(),
             "expected token-budget omission notice when workload exceeds halved High-pressure budget"
         );
     }

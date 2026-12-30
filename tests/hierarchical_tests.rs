@@ -1019,8 +1019,9 @@ async fn test_compact_schema_provenance_spoof_truncation_budget_and_warning_dedu
         );
     }
 
-    // 9. Operation-wide output budget enforcement blocks synthesis when exhausted.
+    // 9. Explicit user-configured operation-wide output budget enforcement blocks synthesis when exhausted.
     let mut tight_req = req.clone();
+    tight_req.limits.enforce_cumulative_limits = true;
     tight_req.limits.max_operation_output_tokens = 120;
     let tight_svc = HierarchicalAnalysisService::new(
         SubprocessGitBackend,
@@ -1803,6 +1804,7 @@ async fn test_slot_isolation_cross_slot_mismatch_and_bounded_correction() {
         ),
     );
     let mut tight = req.clone();
+    tight.limits.enforce_cumulative_limits = true;
     tight.limits.max_requests_per_operation = 3; // allows 2 units + synthesis only, NO retry
     let svc_nr = HierarchicalAnalysisService::new(
         SubprocessGitBackend,
@@ -2962,8 +2964,9 @@ async fn multibatch_planning_splits_33_units_deterministically_and_enforces_limi
         q_limits.max_operation_input_tokens / 2
     );
 
-    // Simple (hard sequential cap 12) rejects 33 units with PolicyRejected.
-    let s_limits = HierarchicalBudgetLimits::for_profile(ResourceProfile::Simple);
+    // Explicit user-configured Simple budget (hard sequential cap 12) rejects 33 units with PolicyRejected.
+    let mut s_limits = HierarchicalBudgetLimits::for_profile(ResourceProfile::Simple);
+    s_limits.enforce_cumulative_limits = true;
     let svc_s = HierarchicalAnalysisService::new(
         SubprocessGitBackend,
         MockHierProvider::new(vec!["m-local".to_string()]),
@@ -2988,7 +2991,7 @@ async fn multibatch_planning_splits_33_units_deterministically_and_enforces_limi
     );
     assert_eq!(res_s.requests_executed, 0);
 
-    // Balanced (hard sequential cap 96, input budget 65,536) allows 33 small units across 3 sequential batches.
+    // Default adaptive Balanced plans 33 units across 3 sequential batches with no arbitrary rejection.
     let b_limits = HierarchicalBudgetLimits::for_profile(ResourceProfile::Balanced);
     let dry_b = build_dry_run_plan(
         &plan_a,
@@ -3001,6 +3004,25 @@ async fn multibatch_planning_splits_33_units_deterministically_and_enforces_limi
     assert!(dry_b.known_omissions.is_empty());
     assert!(
         dry_b
+            .warnings
+            .iter()
+            .any(|w| w.contains("adaptive sequential execution"))
+    );
+
+    // With explicit finite budget enforcement enabled, Balanced still notes sequential extension.
+    let mut b_capped = b_limits.clone();
+    b_capped.enforce_cumulative_limits = true;
+    let dry_b_capped = build_dry_run_plan(
+        &plan_a,
+        &b_capped,
+        ResourcePressureLevel::Normal,
+        4_000,
+        10_000,
+    );
+    assert_eq!(dry_b_capped.batch_count, 3);
+    assert!(dry_b_capped.known_omissions.is_empty());
+    assert!(
+        dry_b_capped
             .warnings
             .iter()
             .any(|w| w.contains("extends to 3 sequential batches"))
@@ -3040,12 +3062,29 @@ async fn sixty_seven_unit_workload_plans_six_batches_and_enforces_token_and_hard
     let plan = build_analysis_unit_plan(&snap, &diff, &analysis, &b_limits);
     assert_eq!(plan.units.len(), 67);
 
-    // 1. Balanced plans 6 sequential batches (12*5 + 7) AND honestly flags expected output budget
-    //    exceedance before execution (67 summaries + synthesis > 5,120 Balanced ceiling),
-    //    whereas Quality fits the complete workload across 4 sequential batches.
-    let dry_ok = build_dry_run_plan(
+    // 0. Default adaptive Balanced accepts the 67-unit workload across 6 sequential batches.
+    let dry_adaptive = build_dry_run_plan(
         &plan,
         &b_limits,
+        ResourcePressureLevel::Normal,
+        4_000,
+        5_849,
+    );
+    assert_eq!(dry_adaptive.batch_count, 6);
+    assert!(dry_adaptive.known_omissions.is_empty());
+    assert_eq!(
+        dry_adaptive.workload_estimate.verdict,
+        commit::hierarchical::PreflightVerdict::Fits
+    );
+
+    // 1. With explicit finite budget enforcement enabled, Balanced plans 6 sequential batches
+    //    (12*5 + 7) AND honestly flags expected output budget exceedance before execution
+    //    (67 summaries + synthesis > 5,120 Balanced ceiling), whereas Quality fits across 4.
+    let mut b_capped = b_limits.clone();
+    b_capped.enforce_cumulative_limits = true;
+    let dry_ok = build_dry_run_plan(
+        &plan,
+        &b_capped,
         ResourcePressureLevel::Normal,
         4_000,
         5_849,
@@ -3076,7 +3115,8 @@ async fn sixty_seven_unit_workload_plans_six_batches_and_enforces_token_and_hard
             .any(|o| o.contains("cumulative output budget"))
     );
 
-    let q_limits = HierarchicalBudgetLimits::for_profile(ResourceProfile::Quality);
+    let mut q_limits = HierarchicalBudgetLimits::for_profile(ResourceProfile::Quality);
+    q_limits.enforce_cumulative_limits = true;
     let dry_q_67 = build_dry_run_plan(
         &plan,
         &q_limits,
@@ -3093,10 +3133,10 @@ async fn sixty_seven_unit_workload_plans_six_batches_and_enforces_token_and_hard
             .any(|w| w.contains("extends to 4 sequential batches"))
     );
 
-    // 2. Exceeds Balanced cumulative input budget (90,000 > 65,536) -> explicitly flagged as token budget!
+    // 2. Exceeds explicit Balanced cumulative input budget (90,000 > 65,536) -> flagged as token budget!
     let dry_tok = build_dry_run_plan(
         &plan,
-        &b_limits,
+        &b_capped,
         ResourcePressureLevel::Normal,
         4_000,
         90_000,
@@ -3123,8 +3163,9 @@ async fn sixty_seven_unit_workload_plans_six_batches_and_enforces_token_and_hard
     assert_eq!(dry_high.batch_count, 12);
     assert!(dry_high.max_batches >= 8);
 
-    // 4. Hard ceiling still rejects runaway workloads (e.g., artificially tight hard cap on service).
+    // 4. Explicit user-configured ceiling still rejects runaway workloads on service.
     let mut tiny_tok = b_limits.clone();
+    tiny_tok.enforce_cumulative_limits = true;
     tiny_tok.max_operation_input_tokens = 1_000;
     let svc_tok = HierarchicalAnalysisService::new(
         SubprocessGitBackend,
@@ -3625,8 +3666,9 @@ async fn temporary_pressure_pause_recovers_without_resetting_tokens_or_replaying
         assert!(res2.total_input_tokens >= saved_in);
     }
 
-    // Permanent policy rejection: even under Normal pressure, ceiling too small for 4 units.
+    // Permanent policy rejection: with explicit cumulative cap enabled, ceiling too small for 4 units.
     let mut perm_limits = limits.clone();
+    perm_limits.enforce_cumulative_limits = true;
     perm_limits.max_operation_input_tokens = 100;
     let req_perm = HierarchicalAnalysisRequest {
         operation_id: "op-perm-reject".to_string(),
@@ -4222,7 +4264,8 @@ fn critical_pressure_zero_capacity_never_panics_and_halts_cleanly() {
 fn profile_compatibility_rejects_output_time_and_pressure_exhaustion() {
     use commit::hierarchical::{check_workload_fit, compatible_profiles_for_workload_full};
 
-    let balanced = HierarchicalBudgetLimits::for_profile(ResourceProfile::Balanced);
+    let mut balanced = HierarchicalBudgetLimits::for_profile(ResourceProfile::Balanced);
+    balanced.enforce_cumulative_limits = true;
     // Output budget exceeded (Balanced = 5,120).
     assert!(check_workload_fit(&balanced, 10, 10_000, 6_000, None).is_err());
     let out_alts = compatible_profiles_for_workload_full(
@@ -4302,7 +4345,8 @@ async fn cumulative_deadline_enforced_across_resume_and_before_synthesis() {
     let snap = SubprocessGitBackend.capture_snapshot(&dir).unwrap();
     let diff = parse_snapshot_diff(&snap).unwrap();
     let analysis = analyze_staged_changes(&SubprocessGitBackend, &snap, &diff);
-    let limits = HierarchicalBudgetLimits::for_profile(ResourceProfile::Balanced);
+    let mut limits = HierarchicalBudgetLimits::for_profile(ResourceProfile::Balanced);
+    limits.enforce_cumulative_limits = true;
     let plan = build_analysis_unit_plan(&snap, &diff, &analysis, &limits);
     assert_eq!(plan.units.len(), 2);
 
@@ -4448,8 +4492,9 @@ async fn actual_provider_usage_exceeding_estimate_stops_before_next_unit() {
     run_git(&dir, &["add", "."]);
 
     let mut limits = HierarchicalBudgetLimits::for_profile(ResourceProfile::Balanced);
-    // Low enough that actual provider-reported usage on unit 0 (5,000) exhausts budget before unit 1,
-    // even though the static pre-flight estimate is tiny (~100 tokens).
+    // Explicit user-configured budget low enough that actual provider-reported usage on unit 0
+    // (5,000) exhausts budget before unit 1, even though the static pre-flight estimate is tiny.
+    limits.enforce_cumulative_limits = true;
     limits.max_operation_input_tokens = 4_000;
 
     let mut prov = MockHierProvider::new(vec!["m-local".to_string()]);
@@ -4527,7 +4572,15 @@ async fn preflight_estimator_catches_67_unit_balanced_output_budget_before_any_c
     assert_eq!(plan.units.len(), 67);
 
     let raw_diff_tok = (diff.raw_byte_len / commit::context::DEFAULT_CHARS_PER_TOKEN).max(1);
-    let est = estimate_hierarchical_workload(&plan, &b_limits, raw_diff_tok);
+    // 0. Default adaptive Balanced accepts the 67-unit workload with no arbitrary cutoff.
+    let adaptive_est = estimate_hierarchical_workload(&plan, &b_limits, raw_diff_tok);
+    assert_eq!(adaptive_est.verdict, PreflightVerdict::Fits);
+    assert_eq!(adaptive_est.limiting_resource, None);
+
+    // Explicitly enable finite budget enforcement to verify preflight catches output exceedance.
+    let mut b_capped = b_limits.clone();
+    b_capped.enforce_cumulative_limits = true;
+    let est = estimate_hierarchical_workload(&plan, &b_capped, raw_diff_tok);
 
     // 1. Realistic request-envelope input estimate (>> old diff-only 5,849).
     assert!(
@@ -4572,7 +4625,7 @@ async fn preflight_estimator_catches_67_unit_balanced_output_budget_before_any_c
         model_id: "m-local".to_string(),
         convention_rules: CommitConventionRules::default(),
         options: GenerationOptions::default(),
-        limits: b_limits,
+        limits: b_capped,
         policy_inputs: EffectivePolicyInputs::default(),
     };
     let res = svc

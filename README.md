@@ -248,12 +248,12 @@ commit tui --path /path/to/repository
 |---|---|---|
 | `--path <PATH>` | `.` | Path inside the target Git repository |
 | `--model <MODEL>` | configured | Explicitly pin a local Ollama model ID |
-| `--profile <PROFILE>` | `balanced` | `simple`, `balanced`, `quality` (controls budgets/effort, not writing style) |
+| `--profile <PROFILE>` | `balanced` | `simple`, `balanced`, `quality` (controls analysis depth, effort, and preferred batch sizing — not max repository size) |
 | `--style <STYLE>` | `detailed` | `detailed` (subject + overview + bullets) or `concise` |
 | `--convention <CONV>` | `conventional` | `conventional` (Conventional Commits) or `custom` |
 | `--strategy <STRATEGY>` | `auto` | `auto` (matches dry-run planner), `single`, or `hierarchical` |
-| `--workload <WORKLOAD>` | `standard` | `standard`, `extended`, or `custom` cumulative budget policy (independent of profile) |
-| `--approve-extended-workload` | off | Explicitly approve the finite `extended`/`custom` envelope for this run |
+| `--workload <WORKLOAD>` | `standard` | `standard` (adaptive sequential, no arbitrary cumulative cutoff), `extended`, or `custom` (optional explicit user-defined session budgets) |
+| `--approve-extended-workload` | off | Explicitly approve the optional finite `extended`/`custom` envelope for this run |
 | `--max-workload-input-tokens <N>` | mode default | Finite cumulative input-token cap (`extended`/`custom`) |
 | `--max-workload-output-tokens <N>` | mode default | Finite cumulative output-token cap (`extended`/`custom`) |
 | `--max-workload-duration-secs <N>` | mode default | Finite cumulative deadline in seconds (`extended`/`custom`) |
@@ -310,30 +310,33 @@ commit git merge feature-branch
 
 ### Generation Profiles vs. Workload Policies
 
-Commit separates three independent layers so large commits can be analyzed safely without removing safeguards:
+Commit separates three independent layers so large commits can be analyzed safely without arbitrary repository-size rejections:
 
-- **Generation profile** (`--profile simple|balanced|quality`): controls *how deeply* Commit analyzes each request (effort, context richness, per-request input/output allowance).
-- **Workload policy** (`--workload standard|extended|custom`): controls *how much total work* one bounded, sequential, resumable operation may perform across batches.
+- **Generation profile** (`--profile simple|balanced|quality`): controls *how deeply* Commit analyzes each request (effort, context richness, preferred batch sizing, and per-request input/output allowance) — **not** maximum repository size.
+- **Workload policy** (`--workload standard|extended|custom`):
+  - **`standard` (default — adaptive sequential execution):** imposes **no arbitrary cumulative** input-token, output-token, unit, or batch-count cutoff. The finite staged snapshot defines total work; Commit partitions oversized units to fit the model context window and processes batches sequentially under live thermal/RAM/VRAM protections and resumable checkpoints.
+  - **`extended` / `custom` (optional user-defined session budgets):** when you explicitly configure finite cumulative limits (`--max-workload-*`), Commit enforces them strictly, pauses cleanly if reached, and requires explicit approval to expand.
 - **Per-request & hardware safety** (`HardSafetyLimits`, model context window, thermal/RAM/VRAM limits): always enforced strictly regardless of workload mode.
 
-`standard` is the default. When a legitimate large staged change exceeds `standard` cumulative limits, Commit displays an approval preview instead of auto-expanding budgets. Explicitly approve an `extended` (or bounded `custom`) envelope with:
+To place an explicit finite session ceiling on a run:
 
 ```bash
 commit generate --profile balanced --workload extended --approve-extended-workload
 ```
 
-#### Default vs. Maximum Cumulative Limits
+#### Reference Budget Tiers & Optional Explicit Caps
 
 | Policy / Ceiling | Max Input Tokens | Max Output Tokens | Max Duration | Max Units | Max Batches | Max Requests | Concurrency |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `Standard` (`Simple`) | `24,576` | `2,304` | `180s` | `12` | `2` | `13` | `1` |
-| `Standard` (`Balanced`) | `65,536` | `5,120` | `300s` | `96` | `8` | `97` | `1` |
-| `Standard` (`Quality`) | `131,072` | `10,240` | `600s` | `320` | `16` | `321` | `1` |
-| `Extended` (default) | `524,288` | `32,768` | `3,600s` | `256` | `64` | `288` | `1` |
-| `Custom` | user-set (finite) | user-set (finite) | user-set (finite) | user-set (finite) | user-set (finite) | auto / user-set | `1` |
-| Absolute ceiling (`WorkloadSafetyCeilings`) | `2,097,152` | `131,072` | `7,200s` | `512` | `128` | `600` | `1` |
+| `Standard` (default) | adaptive (none) | adaptive (none) | adaptive (none) | adaptive (none) | adaptive (none) | adaptive (none) | `1` |
+| Advisory tier (`Simple`) | `24,576` | `2,304` | `180s` | `12` | `2` | `13` | `1` |
+| Advisory tier (`Balanced`) | `65,536` | `5,120` | `300s` | `96` | `8` | `97` | `1` |
+| Advisory tier (`Quality`) | `131,072` | `10,240` | `600s` | `320` | `16` | `321` | `1` |
+| `Extended` (optional) | `524,288` | `32,768` | `3,600s` | `256` | `64` | `288` | `1` |
+| `Custom` (optional) | user-set (finite) | user-set (finite) | user-set (finite) | user-set (finite) | user-set (finite) | auto / user-set | `1` |
+| Absolute ceiling (`WorkloadSafetyCeilings` for explicit caps) | `2,097,152` | `131,072` | `7,200s` | `512` | `128` | `600` | `1` |
 
-*Per-request input/output limits, model context windows, and hardware/thermal protections remain governed by the generation profile and hard safety limits in every mode.*
+*Per-request input/output limits, model context windows, and hardware/thermal protections remain governed by the generation profile and hard safety limits in every mode. Legacy checkpoints that saved an explicit `Extended`/`Custom` envelope (such as `op-1798630820303`) continue to enforce that saved envelope strictly on resume without silently relaxing it.*
 
 #### Approval, Progress, Cancellation & Recovery
 

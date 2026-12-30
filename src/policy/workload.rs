@@ -13,16 +13,21 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use thiserror::Error;
 
-/// Execution mode governing cumulative operation budgets independently of `ResourceProfile`.
+/// Execution mode governing optional cumulative operation budgets independently of `ResourceProfile`.
+///
+/// NOTE: Default `Standard` mode executes adaptively with **no arbitrary default cumulative
+/// token, unit, or batch cutoff** — per-request context limits and live thermal/RAM/VRAM
+/// protections govern safety instead. `Extended` and `Custom` are retained for explicit,
+/// user-configured finite session budgets and backward-compatible checkpoint recovery.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WorkloadMode {
-    /// Default mode preserving existing per-profile cumulative ceilings.
+    /// Default adaptive execution over the entire finite snapshot (no arbitrary cumulative cutoff).
     #[default]
     Standard,
-    /// Large-commit mode with finite expanded cumulative budgets requiring explicit approval.
+    /// Explicit finite cumulative budget preset (legacy/opt-in session budget).
     Extended,
-    /// User-supplied finite cumulative budgets strictly bounded by [`WorkloadSafetyCeilings`].
+    /// Explicit user-supplied finite cumulative budget strictly enforced when configured.
     Custom,
 }
 
@@ -37,6 +42,37 @@ impl WorkloadMode {
 
     pub fn requires_explicit_approval(self) -> bool {
         matches!(self, Self::Extended | Self::Custom)
+    }
+
+    /// Returns `true` only when the user explicitly opted into a finite cumulative budget
+    /// (`Extended` or `Custom`). Default `Standard` runs impose no arbitrary cumulative cutoff.
+    pub fn enforces_cumulative_limits(self) -> bool {
+        matches!(self, Self::Extended | Self::Custom)
+    }
+}
+
+/// Optional user-configured cumulative operational budgets.
+///
+/// All fields default to `None` (no hidden default cumulative cutoff). When explicitly set,
+/// execution monitors actual consumption and pauses cleanly with checkpoint retained when reached.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationalBudget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_duration_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_requests: Option<usize>,
+}
+
+impl OperationalBudget {
+    pub fn has_any_limit(&self) -> bool {
+        self.max_input_tokens.is_some()
+            || self.max_output_tokens.is_some()
+            || self.max_duration_secs.is_some()
+            || self.max_requests.is_some()
     }
 }
 

@@ -683,9 +683,16 @@ pub struct HierarchicalBudgetLimits {
     pub max_files_per_unit: usize,
     pub max_diff_bytes_per_unit: usize,
     pub per_unit_output_tokens: u64,
-    /// Workload mode controlling cumulative operation budgets independently of `profile`.
+    /// Workload mode controlling optional cumulative operation budgets independently of `profile`.
     #[serde(default)]
     pub workload_mode: WorkloadMode,
+    /// When `false` (default adaptive execution), finite repository workloads are NOT rejected
+    /// for cumulative input-token, output-token, unit, or batch counts — only per-request context
+    /// limits and live thermal/RAM/VRAM protections apply. Set to `true` only when the user
+    /// explicitly configures a finite operational budget (`Extended`/`Custom`) or resumes a legacy
+    /// checkpoint that recorded one.
+    #[serde(default)]
+    pub enforce_cumulative_limits: bool,
 }
 
 impl HierarchicalBudgetLimits {
@@ -710,6 +717,7 @@ impl HierarchicalBudgetLimits {
                 max_diff_bytes_per_unit: 24_576,
                 per_unit_output_tokens: 320,
                 workload_mode: WorkloadMode::Standard,
+                enforce_cumulative_limits: false,
             },
             ResourceProfile::Balanced => Self {
                 profile,
@@ -726,6 +734,7 @@ impl HierarchicalBudgetLimits {
                 max_diff_bytes_per_unit: 32_768,
                 per_unit_output_tokens: 384,
                 workload_mode: WorkloadMode::Standard,
+                enforce_cumulative_limits: false,
             },
             ResourceProfile::Quality => Self {
                 profile,
@@ -742,6 +751,7 @@ impl HierarchicalBudgetLimits {
                 max_diff_bytes_per_unit: 32_768,
                 per_unit_output_tokens: 448,
                 workload_mode: WorkloadMode::Standard,
+                enforce_cumulative_limits: false,
             },
         }
     }
@@ -758,6 +768,7 @@ impl HierarchicalBudgetLimits {
         let mut limits = Self::for_profile(profile);
         let ceilings = WorkloadSafetyCeilings::default();
         limits.workload_mode = workload.mode;
+        limits.enforce_cumulative_limits = workload.mode.enforces_cumulative_limits();
         limits.max_operation_input_tokens = workload
             .max_input_tokens
             .min(ceilings.max_cumulative_input_tokens);
@@ -1000,6 +1011,12 @@ pub fn check_workload_fit_detailed(
             "critical resource pressure leaves zero batch capacity".to_string(),
         ));
     }
+    // When no explicit user-configured cumulative budget is active, every finite repository
+    // workload is eligible for adaptive sequential processing under per-request context limits
+    // and live thermal/memory protections.
+    if !eff.enforce_cumulative_limits {
+        return Ok(());
+    }
     let hard_units = eff.hard_max_total_analysis_units();
     let hard_batches = eff.hard_max_batches();
     let needed_batches = required_units.div_ceil(eff.max_units_per_batch);
@@ -1085,7 +1102,11 @@ pub fn evaluate_profile_compatibility_matrix(
     candidates
         .into_iter()
         .map(|profile| {
-            let base = HierarchicalBudgetLimits::for_profile(profile);
+            let mut base = HierarchicalBudgetLimits::for_profile(profile);
+            // Advisory profile-comparison table evaluates each profile's finite reference budget
+            // so callers can compare input/output/deadline/unit tiers independently of default
+            // uncapped adaptive execution.
+            base.enforce_cumulative_limits = true;
             let (eff, _) = base.adjust_for_pressure(pressure);
             let max_units = eff.hard_max_total_analysis_units();
             match check_workload_fit_detailed(
@@ -1183,7 +1204,9 @@ pub fn compatible_profiles_for_workload_full(
         if profile == current_profile {
             continue;
         }
-        let base = HierarchicalBudgetLimits::for_profile(profile);
+        let mut base = HierarchicalBudgetLimits::for_profile(profile);
+        // Evaluate each profile's finite advisory tier so alternative suggestions stay meaningful.
+        base.enforce_cumulative_limits = true;
         let (eff, _) = base.adjust_for_pressure(pressure);
         if check_workload_fit(
             &eff,
@@ -1224,7 +1247,9 @@ pub fn compatible_profiles_for_units(
         if profile == current_profile {
             continue;
         }
-        let base = HierarchicalBudgetLimits::for_profile(profile);
+        let mut base = HierarchicalBudgetLimits::for_profile(profile);
+        // Evaluate each profile's finite advisory tier so alternative suggestions stay meaningful.
+        base.enforce_cumulative_limits = true;
         let (eff, _) = base.adjust_for_pressure(pressure);
         if eff.max_analysis_units >= required_units && eff.max_analysis_units > 0 {
             let est_requests = (required_units + 1).min(eff.max_requests_per_operation);
