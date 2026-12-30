@@ -44,6 +44,10 @@ pub struct TuiCheckpointItem {
     pub profile_label: String,
     pub eligible: bool,
     pub eligibility_reason: String,
+    pub batch_summary_label: Option<String>,
+    pub partition_summary_label: Option<String>,
+    pub usage_summary_label: Option<String>,
+    pub interruption_label: Option<String>,
 }
 
 impl TuiCheckpointItem {
@@ -92,6 +96,38 @@ impl TuiCheckpointItem {
                 Some(issue) => (issue.label().to_string(), issue.description()),
             };
 
+            let meta = &rec.execution_metadata;
+            let batch_summary_label = (meta.batch_count > 0)
+                .then(|| format!("{}/{} completed", meta.completed_batches, meta.batch_count));
+            let partition_summary_label = (meta.planned_partitions > 0).then(|| {
+                format!(
+                    "{}/{} analyzed ({} failed)",
+                    meta.analyzed_partitions, meta.planned_partitions, meta.failed_partitions
+                )
+            });
+            let usage_summary_label = (meta.cumulative_requests_executed > 0
+                || meta.cumulative_input_tokens > 0
+                || meta.cumulative_output_tokens > 0)
+                .then(|| {
+                    format!(
+                        "{} reqs  ·  in={} out={} tok",
+                        meta.cumulative_requests_executed,
+                        meta.cumulative_input_tokens,
+                        meta.cumulative_output_tokens
+                    )
+                });
+            let interruption_label = meta.interruption_kind.as_ref().map(|k| {
+                let kind_tag = if meta.is_temporary_pause {
+                    "temporary"
+                } else {
+                    "non-temporary"
+                };
+                match &meta.interruption_reason {
+                    Some(r) => format!("{k} ({kind_tag}): {r}"),
+                    None => format!("{k} ({kind_tag})"),
+                }
+            });
+
             Self {
                 operation_id: item.operation_id.clone(),
                 short_id,
@@ -103,6 +139,10 @@ impl TuiCheckpointItem {
                 profile_label: format!("{:?}", rec.resource_profile),
                 eligible,
                 eligibility_reason,
+                batch_summary_label,
+                partition_summary_label,
+                usage_summary_label,
+                interruption_label,
             }
         } else {
             let (status_label, eligibility_reason) = match &item.issue {
@@ -123,6 +163,10 @@ impl TuiCheckpointItem {
                 profile_label: "n/a".to_string(),
                 eligible: false,
                 eligibility_reason,
+                batch_summary_label: None,
+                partition_summary_label: None,
+                usage_summary_label: None,
+                interruption_label: None,
             }
         }
     }
@@ -219,6 +263,8 @@ pub struct TuiState {
     pub app_version: String,
     pub repo: TuiRepoSummary,
     pub profile: ResourceProfile,
+    pub default_profile: ResourceProfile,
+    pub one_time_profile_override: Option<ResourceProfile>,
     pub convention_label: String,
     pub candidate_count: usize,
     pub ollama_available: bool,
@@ -294,6 +340,8 @@ impl TuiState {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             repo,
             profile,
+            default_profile: profile,
+            one_time_profile_override: None,
             convention_label,
             candidate_count,
             ollama_available: false,

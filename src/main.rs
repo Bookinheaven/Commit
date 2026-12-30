@@ -1,4 +1,14 @@
-use clap::{Parser, Subcommand, ValueEnum};
+//! Thin CLI binary entry point for Commit.
+//!
+//! Parses arguments via [`cli::args`], initializes the async runtime, dispatches
+//! commands to library modules (`commit::app`, `commit::generation`, `commit::hierarchical`,
+//! `commit::tui`), and delegates Git-workflow subcommands to [`cli::git_cmd`].
+
+mod cli;
+
+use clap::Parser;
+use cli::args::{Cli, Commands, ConfigCommands, FormatArg, StrategyArg};
+use cli::git_cmd::run_git_command;
 use commit::app::{
     AppExitCode, CliOutcome, OutputFormat, run_config_show, run_doctor, run_generate, run_models,
     run_snapshot,
@@ -8,268 +18,14 @@ use commit::config::{
     load_repo_config, resolve_effective_config, save_global_config,
 };
 use commit::environment::LocalSystemProbe;
-use commit::generation::{CommitConvention, MessageStyle};
-use commit::git::{GitBackend, SubprocessGitBackend};
-use commit::policy::{HardSafetyLimits, ResourceProfile};
+use commit::git::SubprocessGitBackend;
+use commit::policy::HardSafetyLimits;
 use commit::provider::{OllamaConfig, OllamaProvider};
 use commit::supervisor::ExecutionControls;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum FormatArg {
-    Text,
-    Json,
-}
-
-impl From<FormatArg> for OutputFormat {
-    fn from(v: FormatArg) -> Self {
-        match v {
-            FormatArg::Text => OutputFormat::Text,
-            FormatArg::Json => OutputFormat::Json,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum ProfileArg {
-    Simple,
-    Balanced,
-    Quality,
-}
-
-impl From<ProfileArg> for ResourceProfile {
-    fn from(v: ProfileArg) -> Self {
-        match v {
-            ProfileArg::Simple => ResourceProfile::Simple,
-            ProfileArg::Balanced => ResourceProfile::Balanced,
-            ProfileArg::Quality => ResourceProfile::Quality,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum ConventionArg {
-    Conventional,
-    Custom,
-}
-
-impl From<ConventionArg> for CommitConvention {
-    fn from(v: ConventionArg) -> Self {
-        match v {
-            ConventionArg::Conventional => CommitConvention::ConventionalCommits,
-            ConventionArg::Custom => CommitConvention::Custom,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum StyleArg {
-    Detailed,
-    Concise,
-}
-
-impl From<StyleArg> for MessageStyle {
-    fn from(v: StyleArg) -> Self {
-        match v {
-            StyleArg::Detailed => MessageStyle::Detailed,
-            StyleArg::Concise => MessageStyle::Concise,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum StrategyArg {
-    Single,
-    Hierarchical,
-}
-
-#[derive(Parser)]
-#[command(
-    name = "commit",
-    version,
-    about = "Local-first AI Git commit assistant"
-)]
-struct Cli {
-    #[command(subcommand)]
-    command: Option<Commands>,
-}
-
-#[derive(Subcommand)]
-enum Commands {
-    /// Launch the interactive keyboard-first terminal interface.
-    Tui {
-        /// Path inside the target Git repository.
-        #[arg(long, default_value = ".")]
-        path: PathBuf,
-    },
-    /// Generate commit-message candidate(s) from staged changes without committing.
-    Generate {
-        /// Path inside the target Git repository.
-        #[arg(long, default_value = ".")]
-        path: PathBuf,
-        /// Explicitly pin a local model identifier.
-        #[arg(long)]
-        model: Option<String>,
-        /// Resource profile controlling analysis effort and budgets.
-        #[arg(long, value_enum)]
-        profile: Option<ProfileArg>,
-        /// Number of sequential candidates to generate (1-5).
-        #[arg(long)]
-        count: Option<usize>,
-        /// Optional developer-supplied context note.
-        #[arg(long)]
-        context: Option<String>,
-        /// Commit convention mode.
-        #[arg(long, value_enum)]
-        convention: Option<ConventionArg>,
-        /// Commit message detail style (default: detailed).
-        #[arg(long, value_enum)]
-        style: Option<StyleArg>,
-        /// Execution strategy (single-pass default or sequential hierarchical analysis).
-        #[arg(long, value_enum, default_value_t = StrategyArg::Single)]
-        strategy: StrategyArg,
-        /// Print the dry-run analysis plan without calling any AI model.
-        #[arg(long)]
-        dry_run_plan: bool,
-        /// Output format.
-        #[arg(long, value_enum, default_value_t = FormatArg::Text)]
-        format: FormatArg,
-    },
-    /// Inspect the current staged Git snapshot without invoking AI models.
-    Snapshot {
-        /// Path inside the target Git repository.
-        #[arg(long, default_value = ".")]
-        path: PathBuf,
-        /// Output format.
-        #[arg(long, value_enum, default_value_t = FormatArg::Text)]
-        format: FormatArg,
-    },
-    /// Inspect local Ollama availability, installed models, and loaded models.
-    Models {
-        /// Output format.
-        #[arg(long, value_enum, default_value_t = FormatArg::Text)]
-        format: FormatArg,
-    },
-    /// Inspect or initialize schema-versioned TOML configuration.
-    Config {
-        #[command(subcommand)]
-        action: Option<ConfigCommands>,
-        /// Path inside the target Git repository (for resolving `.commit.toml`).
-        #[arg(long, default_value = ".")]
-        path: PathBuf,
-        /// Output format.
-        #[arg(long, value_enum, default_value_t = FormatArg::Text)]
-        format: FormatArg,
-    },
-    /// Run sanitized environment, Git, Ollama, and configuration diagnostics.
-    Doctor {
-        /// Path inside the target Git repository.
-        #[arg(long, default_value = ".")]
-        path: PathBuf,
-        /// Output format.
-        #[arg(long, value_enum, default_value_t = FormatArg::Text)]
-        format: FormatArg,
-    },
-    /// Human-approved Git workflow operations (status, branches, commit, push, commit-push, merge).
-    Git {
-        #[command(subcommand)]
-        action: GitCommands,
-    },
-}
-
-#[derive(Subcommand)]
-enum GitCommands {
-    /// Inspect read-only repository status, remotes, divergence, and recent commits.
-    Status {
-        #[arg(long, default_value = ".")]
-        path: PathBuf,
-        #[arg(long, value_enum, default_value_t = FormatArg::Text)]
-        format: FormatArg,
-    },
-    /// List local branches with upstream and ahead/behind counts.
-    Branches {
-        #[arg(long, default_value = ".")]
-        path: PathBuf,
-        #[arg(long, value_enum, default_value_t = FormatArg::Text)]
-        format: FormatArg,
-    },
-    /// Create a Git commit from the existing staged index (requires explicit approval).
-    Commit {
-        #[arg(long, default_value = ".")]
-        path: PathBuf,
-        #[arg(long, conflicts_with = "message_file")]
-        message: Option<String>,
-        #[arg(long, conflicts_with = "message")]
-        message_file: Option<PathBuf>,
-        #[arg(long)]
-        dry_run: bool,
-        #[arg(long)]
-        yes: bool,
-        #[arg(long, value_enum, default_value_t = FormatArg::Text)]
-        format: FormatArg,
-    },
-    /// Push existing local commits without force flags (requires explicit approval).
-    Push {
-        #[arg(long, default_value = ".")]
-        path: PathBuf,
-        #[arg(long)]
-        remote: Option<String>,
-        #[arg(long)]
-        branch: Option<String>,
-        #[arg(long)]
-        dry_run: bool,
-        #[arg(long)]
-        yes: bool,
-        #[arg(long, value_enum, default_value_t = FormatArg::Text)]
-        format: FormatArg,
-    },
-    /// Commit staged changes and then separately approve pushing the new commit.
-    CommitPush {
-        #[arg(long, default_value = ".")]
-        path: PathBuf,
-        #[arg(long, conflicts_with = "message_file")]
-        message: Option<String>,
-        #[arg(long, conflicts_with = "message")]
-        message_file: Option<PathBuf>,
-        #[arg(long)]
-        remote: Option<String>,
-        #[arg(long)]
-        branch: Option<String>,
-        #[arg(long)]
-        dry_run: bool,
-        #[arg(long)]
-        yes: bool,
-        #[arg(long, value_enum, default_value_t = FormatArg::Text)]
-        format: FormatArg,
-    },
-    /// Merge <source-branch> into the current branch after clean merge-tree preflight.
-    Merge {
-        source_branch: String,
-        #[arg(long, default_value = ".")]
-        path: PathBuf,
-        #[arg(long)]
-        dry_run: bool,
-        #[arg(long)]
-        yes: bool,
-        #[arg(long, value_enum, default_value_t = FormatArg::Text)]
-        format: FormatArg,
-    },
-}
-
-#[derive(Subcommand)]
-enum ConfigCommands {
-    /// Display sanitized effective configuration.
-    Show,
-    /// Write a default global configuration file safely.
-    Init {
-        /// Overwrite an existing configuration file.
-        #[arg(long)]
-        force: bool,
-    },
-}
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -442,6 +198,7 @@ async fn async_main(cli: Cli) -> CliOutcome {
             style,
             strategy,
             dry_run_plan,
+            resume,
             format,
         } => {
             let overrides = CliOverrides {
@@ -464,70 +221,30 @@ async fn async_main(cli: Cli) -> CliOutcome {
             };
 
             if dry_run_plan {
-                let snap = match SubprocessGitBackend.capture_snapshot(&path) {
-                    Ok(s) => s,
-                    Err(err) => {
+                let cancel = CancellationToken::new();
+                // Reuse the exact same planner helper used by `--strategy auto` and `commit tui`
+                // so dry-run plans and runtime strategy selection never diverge.
+                let dry_provider = build_ollama_provider(&eff).ok();
+                let plan = match commit::app::plan_generation_strategy(
+                    &SubprocessGitBackend,
+                    dry_provider.as_ref(),
+                    LocalSystemProbe,
+                    &path,
+                    &eff,
+                    &cancel,
+                    SystemTime::now(),
+                )
+                .await
+                {
+                    Ok(p) => p,
+                    Err(msg) => {
                         return CliOutcome {
                             exit_code: AppExitCode::NotAGitRepoOrNoChanges,
                             stdout: String::new(),
-                            stderr: format!("Error: {err}\n"),
+                            stderr: format!("Error: {msg}\n"),
                         };
                     }
                 };
-                let parsed = match commit::diff::parse_snapshot_diff(&snap) {
-                    Ok(d) => d,
-                    Err(err) => {
-                        return CliOutcome {
-                            exit_code: AppExitCode::GenerationFailed,
-                            stdout: String::new(),
-                            stderr: format!("Error: {err}\n"),
-                        };
-                    }
-                };
-                let analysis =
-                    commit::analysis::analyze_staged_changes(&SubprocessGitBackend, &snap, &parsed);
-                let limits =
-                    commit::hierarchical::HierarchicalBudgetLimits::for_profile(eff.profile);
-                let unit_plan = commit::hierarchical::build_analysis_unit_plan(
-                    &snap, &parsed, &analysis, &limits,
-                );
-                let monitor = commit::environment::ResourceMonitor::new(LocalSystemProbe);
-                let cancel = CancellationToken::new();
-                // Reuse the exact same provider residency probe as runtime so dry-run
-                // and execution agree on effective pressure and max_analysis_units.
-                let dry_provider = build_ollama_provider(&eff).ok();
-                let assessment = monitor
-                    .assess_environment(dry_provider.as_ref(), &cancel)
-                    .await;
-                let now = SystemTime::now();
-                let prelim = commit::policy::evaluate_preliminary_policy_for_model(
-                    &eff.policy_inputs,
-                    &assessment,
-                    eff.preferred_model.as_deref(),
-                    now,
-                );
-                let env_tokens = commit::generation::estimate_prompt_envelope_tokens(
-                    &eff.convention_rules,
-                    &eff.generation_options,
-                    snap.manifest.entries.len().min(32),
-                );
-                let est_prompt_tokens = commit::context::compile_context_with_default_estimator(
-                    &snap,
-                    &parsed,
-                    &analysis,
-                    &prelim
-                        .to_preliminary_budget()
-                        .with_prompt_envelope(env_tokens),
-                )
-                .map(|pkg| pkg.cost.estimated_input_tokens.saturating_add(env_tokens))
-                .unwrap_or_else(|_| (parsed.raw_byte_len / 4).max(1).saturating_add(env_tokens));
-                let plan = commit::hierarchical::build_dry_run_plan(
-                    &unit_plan,
-                    &limits,
-                    prelim.pressure_level,
-                    prelim.max_estimated_input_tokens,
-                    est_prompt_tokens,
-                );
                 let out = match format.into() {
                     OutputFormat::Json => serde_json::to_string_pretty(&plan).unwrap_or_default(),
                     OutputFormat::Text => format!(
@@ -573,14 +290,55 @@ async fn async_main(cli: Cli) -> CliOutcome {
             });
 
             let now = SystemTime::now();
-            let op_id = format!(
-                "op-{}",
-                now.duration_since(UNIX_EPOCH)
-                    .unwrap_or(Duration::ZERO)
-                    .as_millis()
-            );
+            let is_resuming = resume.is_some();
+            let op_id = resume.unwrap_or_else(|| {
+                format!(
+                    "op-{}",
+                    now.duration_since(UNIX_EPOCH)
+                        .unwrap_or(Duration::ZERO)
+                        .as_millis()
+                )
+            });
 
-            if matches!(strategy, StrategyArg::Hierarchical) {
+            let use_hierarchical = if is_resuming {
+                true
+            } else {
+                match strategy {
+                    StrategyArg::Hierarchical => true,
+                    StrategyArg::Single => false,
+                    StrategyArg::Auto => {
+                        // Only auto-switch to hierarchical when a single model is pinned/available
+                        // and the shared planner recommends HierarchicalSequential.
+                        if eff.preferred_model.is_some() {
+                            match commit::app::plan_generation_strategy(
+                                &SubprocessGitBackend,
+                                Some(&provider),
+                                LocalSystemProbe,
+                                &path,
+                                &eff,
+                                &controls.operation_token(),
+                                now,
+                            )
+                            .await
+                            {
+                                Ok(p) => p.strategy
+                                    == commit::hierarchical::ProcessingStrategy::HierarchicalSequential,
+                                Err(msg) => {
+                                    return CliOutcome {
+                                        exit_code: AppExitCode::GenerationFailed,
+                                        stdout: String::new(),
+                                        stderr: format!("Error: generation planning failed: {msg}\n"),
+                                    };
+                                }
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                }
+            };
+
+            if use_hierarchical {
                 let Some(model_id) = eff.preferred_model.clone() else {
                     return CliOutcome {
                         exit_code: AppExitCode::SelectionRequired,
@@ -606,7 +364,11 @@ async fn async_main(cli: Cli) -> CliOutcome {
                     ),
                     policy_inputs: eff.policy_inputs.clone(),
                 };
-                let res = svc.execute(&path, &h_req, &controls, now).await;
+                let res = if is_resuming {
+                    svc.execute_resume(&path, &h_req, &controls, now).await
+                } else {
+                    svc.execute(&path, &h_req, &controls, now).await
+                };
                 let exit = if res.final_state == commit::supervisor::OperationState::Completed
                     && !res.incomplete_coverage
                 {
@@ -625,10 +387,14 @@ async fn async_main(cli: Cli) -> CliOutcome {
                             && let Some(cand) = generation.candidates.first()
                         {
                             format!(
-                                "{}\n\nUnits: {}/{}  Requests: {}  Tokens: in={} out={}  Incomplete: {}\n",
+                                "{}\n\nUnits: {}/{}  Batches: {}/{}  Partitions: {}/{}  Requests: {}  Tokens: in={} out={}  Incomplete: {}\n",
                                 cand.message.format_plain(),
                                 res.coverage_report.summarized_units,
                                 res.coverage_report.total_units,
+                                res.coverage_report.completed_batches,
+                                res.coverage_report.batch_count,
+                                res.coverage_report.analyzed_partitions,
+                                res.coverage_report.planned_partitions,
                                 res.requests_executed,
                                 res.total_input_tokens,
                                 res.total_output_tokens,
@@ -639,10 +405,104 @@ async fn async_main(cli: Cli) -> CliOutcome {
                         }
                     }
                 };
-                let stderr = res
+                let mut stderr = res
                     .failure_message
+                    .as_ref()
                     .map(|m| format!("Error: {m}\n"))
                     .unwrap_or_default();
+                if matches!(format.into(), OutputFormat::Text)
+                    && res.final_state != commit::supervisor::OperationState::Completed
+                {
+                    let c = &res.coverage_report;
+                    stderr.push_str(&format!(
+                        "Operation: {}  State: {:?}  Pressure: {:?}  Interruption: {:?}\n",
+                        res.operation_id,
+                        res.final_state,
+                        res.current_pressure_level,
+                        res.interruption_classification,
+                    ));
+                    stderr.push_str(&format!(
+                        "Units: {}/{} done ({} failed, {} interrupted, {} pending)  Reused: {}  New: {}\n",
+                        c.summarized_units,
+                        c.total_units,
+                        c.failed_units,
+                        c.interrupted_units,
+                        c.pending_units,
+                        res.reused_units_from_checkpoint,
+                        res.newly_executed_units,
+                    ));
+                    stderr.push_str(&format!(
+                        "Batches: {}/{} done ({} partial, {} paused, {} failed, {} pending)  Partitions: {}/{} analyzed ({} failed)  Synthesis pending: {}\n",
+                        c.completed_batches,
+                        c.batch_count,
+                        c.partially_completed_batches,
+                        c.paused_batches,
+                        c.failed_batches,
+                        c.pending_batches,
+                        c.analyzed_partitions,
+                        c.planned_partitions,
+                        c.failed_partitions,
+                        c.pending_synthesis,
+                    ));
+                    stderr.push_str(&format!(
+                        "Tokens: in={} (rem={:?})  out={} (rem={:?})  Checkpoint retained: {}\n",
+                        res.total_input_tokens,
+                        res.remaining_input_token_budget,
+                        res.total_output_tokens,
+                        res.remaining_output_token_budget,
+                        res.checkpoint_retained,
+                    ));
+                }
+                if matches!(format.into(), OutputFormat::Text)
+                    && let Some(generation) = &res.final_generation
+                    && let Some(cand) = generation.candidates.first()
+                {
+                    stderr.push_str(&format!(
+                        "[{}] model={} validation={:?} quality_gate={} convention_compliant={} verified_refs={} review_required={}\n",
+                        cand.candidate_id,
+                        cand.provider_model_id,
+                        cand.validation.status,
+                        cand.validation.quality_gate_status(),
+                        cand.validation.convention_compliant,
+                        cand.validation.verified_evidence_count,
+                        cand.review_required
+                    ));
+                    for issue in &cand.validation.issues {
+                        stderr.push_str(&format!("  error [{}]: {}\n", issue.code, issue.message));
+                    }
+                    for warn in &cand.validation.warnings {
+                        stderr.push_str(&format!("  warning [{}]: {}\n", warn.code, warn.message));
+                    }
+                }
+                if let Some(rec) = &res.profile_recovery {
+                    if !rec.profile_matrix.is_empty() {
+                        stderr.push_str(
+                            "Profile compatibility (effective limits under current pressure):\n",
+                        );
+                        stderr.push_str("  Profile    Effective In   Est. In   Units   Result\n");
+                        for row in &rec.profile_matrix {
+                            stderr.push_str(&format!(
+                                "  {:<9}  {:>12}  {:>8}  {:>5}   {}\n",
+                                format!("{:?}", row.profile),
+                                row.effective_input_budget,
+                                row.estimated_input_tokens,
+                                row.required_units,
+                                row.verdict
+                            ));
+                        }
+                    }
+                    if let Some(alt) = rec.alternatives.first() {
+                        let flag = format!("{:?}", alt.profile).to_ascii_lowercase();
+                        stderr.push_str(&format!(
+                            "Hint: re-run with `--profile {flag}` (max {} units, ~{} provider requests) or `--strategy single`.\n",
+                            alt.max_analysis_units, alt.estimated_request_count
+                        ));
+                    } else {
+                        stderr.push_str(
+                            "Hint: no configured profile fits this workload under current resource limits; try `--strategy single` or stage fewer files.\n",
+                        );
+                    }
+                }
                 return CliOutcome {
                     exit_code: exit,
                     stdout,
@@ -667,427 +527,6 @@ async fn async_main(cli: Cli) -> CliOutcome {
     }
 }
 
-fn run_git_command(action: GitCommands) -> CliOutcome {
-    use commit::git_workflow::{
-        ApprovalSource, CommitRequest, GitOperationApproval, GitWorkflowService, MergeRequest,
-        PushRequest, build_preview, inspect_repo_status, list_local_branches, plan_commit,
-        plan_merge, plan_push,
-    };
-    use std::io::IsTerminal;
-
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let svc = GitWorkflowService;
-
-    let read_message =
-        |msg: Option<String>, msg_file: Option<PathBuf>| -> Result<String, CliOutcome> {
-            match (msg, msg_file) {
-                (Some(m), None) => Ok(m),
-                (None, Some(p)) => std::fs::read_to_string(&p).map_err(|e| CliOutcome {
-                    exit_code: AppExitCode::UsageOrConfigError,
-                    stdout: String::new(),
-                    stderr: format!(
-                        "Error: failed to read message file '{}': {e}\n",
-                        p.display()
-                    ),
-                }),
-                _ => Err(CliOutcome {
-                    exit_code: AppExitCode::UsageOrConfigError,
-                    stdout: String::new(),
-                    stderr: "Error: explicit --message or --message-file is required\n".to_string(),
-                }),
-            }
-        };
-
-    let obtain_approval = |plan: &commit::git_workflow::GitOperationPlan,
-                           yes: bool,
-                           prompt_label: &str|
-     -> Result<GitOperationApproval, CliOutcome> {
-        let preview = build_preview(plan);
-        if yes {
-            return Ok(GitOperationApproval::for_plan(
-                plan,
-                ApprovalSource::ExplicitYesFlag,
-                now_ms,
-            ));
-        }
-        if !std::io::stdin().is_terminal() {
-            return Err(CliOutcome {
-                exit_code: AppExitCode::UsageOrConfigError,
-                stdout: String::new(),
-                stderr: format!(
-                    "Error: explicit human approval is required for '{prompt_label}' in non-interactive mode; re-run with --yes or --dry-run\n"
-                ),
-            });
-        }
-        eprintln!("PREVIEW: {}", preview.summary);
-        for d in &preview.details {
-            eprintln!("  {d}");
-        }
-        for w in &preview.warnings {
-            eprintln!("  warning: {w}");
-        }
-        eprint!("Approve '{prompt_label}'? [y/N]: ");
-        let _ = std::io::Write::flush(&mut std::io::stderr());
-        let mut line = String::new();
-        let _ = std::io::stdin().read_line(&mut line);
-        let ans = line.trim().to_ascii_lowercase();
-        if ans == "y" || ans == "yes" {
-            Ok(GitOperationApproval::for_plan(
-                plan,
-                ApprovalSource::InteractiveCli,
-                now_ms,
-            ))
-        } else {
-            Err(CliOutcome {
-                exit_code: AppExitCode::Cancelled,
-                stdout: String::new(),
-                stderr: "Operation cancelled before execution.\n".to_string(),
-            })
-        }
-    };
-
-    match action {
-        GitCommands::Status { path, format } => match inspect_repo_status(&path) {
-            Ok(report) => {
-                let stdout = match format.into() {
-                    OutputFormat::Json => serde_json::to_string_pretty(&report).unwrap_or_default(),
-                    OutputFormat::Text => {
-                        let mut out = format!(
-                            "Branch: {}\nHEAD: {}\nChanges: staged={} unstaged={} untracked={} unmerged={}\n",
-                            report.branch,
-                            report.head_oid.as_deref().unwrap_or("unborn"),
-                            report.staged_count,
-                            report.unstaged_count,
-                            report.untracked_count,
-                            report.unmerged_count
-                        );
-                        if let Some(up) = &report.upstream {
-                            out.push_str(&format!(
-                                "Upstream: {up} (ahead={} behind={})\n",
-                                report.ahead.unwrap_or(0),
-                                report.behind.unwrap_or(0)
-                            ));
-                        }
-                        if let Some(op) = report.unfinished_operation {
-                            out.push_str(&format!("Unfinished operation: {}\n", op.as_label()));
-                        }
-                        out
-                    }
-                };
-                CliOutcome {
-                    exit_code: AppExitCode::Success,
-                    stdout,
-                    stderr: String::new(),
-                }
-            }
-            Err(err) => git_err_outcome(err),
-        },
-        GitCommands::Branches { path, format } => match list_local_branches(&path) {
-            Ok(branches) => {
-                let stdout = match format.into() {
-                    OutputFormat::Json => {
-                        serde_json::to_string_pretty(&branches).unwrap_or_default()
-                    }
-                    OutputFormat::Text => branches
-                        .iter()
-                        .map(|b| {
-                            let mark = if b.is_current { "*" } else { " " };
-                            let up = b.upstream.as_deref().unwrap_or("-");
-                            format!(
-                                "{mark} {}  {}  upstream={up}",
-                                b.name,
-                                &b.head_oid[..b.head_oid.len().min(8)]
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                };
-                CliOutcome {
-                    exit_code: AppExitCode::Success,
-                    stdout,
-                    stderr: String::new(),
-                }
-            }
-            Err(err) => git_err_outcome(err),
-        },
-        GitCommands::Commit {
-            path,
-            message,
-            message_file,
-            dry_run,
-            yes,
-            format,
-        } => {
-            let msg = match read_message(message, message_file) {
-                Ok(m) => m,
-                Err(o) => return o,
-            };
-            let plan = match plan_commit(
-                &path,
-                CommitRequest {
-                    message: msg,
-                    validate_conventional: true,
-                },
-            ) {
-                Ok(p) => p,
-                Err(err) => return git_err_outcome(err),
-            };
-            if dry_run {
-                return preview_outcome(&build_preview(&plan), format.into());
-            }
-            let approval = match obtain_approval(&plan, yes, "git commit") {
-                Ok(a) => a,
-                Err(o) => return o,
-            };
-            match svc.execute_commit(&plan, &approval) {
-                Ok(res) => result_outcome(&res, format.into()),
-                Err(err) => git_err_outcome(err),
-            }
-        }
-        GitCommands::Push {
-            path,
-            remote,
-            branch,
-            dry_run,
-            yes,
-            format,
-        } => {
-            let plan = match plan_push(
-                &path,
-                PushRequest {
-                    remote,
-                    destination_branch: branch,
-                },
-            ) {
-                Ok(p) => p,
-                Err(err) => return git_err_outcome(err),
-            };
-            if dry_run {
-                return preview_outcome(&build_preview(&plan), format.into());
-            }
-            let approval = match obtain_approval(&plan, yes, "git push") {
-                Ok(a) => a,
-                Err(o) => return o,
-            };
-            match svc.execute_push(&plan, &approval) {
-                Ok(res) => result_outcome(&res, format.into()),
-                Err(err) => git_err_outcome(err),
-            }
-        }
-        GitCommands::CommitPush {
-            path,
-            message,
-            message_file,
-            remote,
-            branch,
-            dry_run,
-            yes,
-            format,
-        } => {
-            let msg = match read_message(message, message_file) {
-                Ok(m) => m,
-                Err(o) => return o,
-            };
-            let c_plan = match plan_commit(
-                &path,
-                CommitRequest {
-                    message: msg,
-                    validate_conventional: true,
-                },
-            ) {
-                Ok(p) => p,
-                Err(err) => return git_err_outcome(err),
-            };
-            if dry_run {
-                return preview_outcome(&build_preview(&c_plan), format.into());
-            }
-            // Step 1: separate commit approval.
-            let c_approval = match obtain_approval(&c_plan, yes, "git commit (step 1 of 2)") {
-                Ok(a) => a,
-                Err(o) => return o,
-            };
-            let c_res = match svc.execute_commit(&c_plan, &c_approval) {
-                Ok(r) => r,
-                Err(err) => return git_err_outcome(err),
-            };
-            // Step 2: inspect push target and obtain SEPARATE push approval.
-            let p_plan = match plan_push(
-                &path,
-                PushRequest {
-                    remote,
-                    destination_branch: branch,
-                },
-            ) {
-                Ok(p) => p,
-                Err(err) => {
-                    return CliOutcome {
-                        exit_code: AppExitCode::GenerationFailed,
-                        stdout: match format.into() {
-                            OutputFormat::Json => {
-                                serde_json::to_string_pretty(&serde_json::json!({
-                                    "commit": c_res,
-                                    "push_error": err.to_string(),
-                                    "local_commit_preserved": true
-                                }))
-                                .unwrap_or_default()
-                            }
-                            OutputFormat::Text => format!(
-                                "Local commit succeeded ({}) and was preserved.\nPush planning failed: {err}\n",
-                                c_res.commit_oid.as_deref().unwrap_or("?")
-                            ),
-                        },
-                        stderr: format!("Error: push planning failed after local commit: {err}\n"),
-                    };
-                }
-            };
-            let p_approval = match obtain_approval(&p_plan, yes, "git push (step 2 of 2)") {
-                Ok(a) => a,
-                Err(mut o) => {
-                    o.stderr.push_str(&format!(
-                        "Note: local commit {} was created and preserved.\n",
-                        c_res.commit_oid.as_deref().unwrap_or("?")
-                    ));
-                    if OutputFormat::from(format) == OutputFormat::Json {
-                        o.stdout = serde_json::to_string_pretty(&serde_json::json!({
-                            "commit": c_res,
-                            "push_cancelled": true,
-                            "local_commit_preserved": true
-                        }))
-                        .unwrap_or_default();
-                    }
-                    return o;
-                }
-            };
-            match svc.execute_push(&p_plan, &p_approval) {
-                Ok(p_res) => CliOutcome {
-                    exit_code: AppExitCode::Success,
-                    stdout: match format.into() {
-                        OutputFormat::Json => serde_json::to_string_pretty(&serde_json::json!({
-                            "commit": c_res,
-                            "push": p_res
-                        }))
-                        .unwrap_or_default(),
-                        OutputFormat::Text => format!("{}\n{}\n", c_res.message, p_res.message),
-                    },
-                    stderr: String::new(),
-                },
-                Err(err) => CliOutcome {
-                    exit_code: AppExitCode::GenerationFailed,
-                    stdout: match format.into() {
-                        OutputFormat::Json => serde_json::to_string_pretty(&serde_json::json!({
-                            "commit": c_res,
-                            "push_error": err.to_string(),
-                            "local_commit_preserved": true
-                        }))
-                        .unwrap_or_default(),
-                        OutputFormat::Text => format!(
-                            "Local commit succeeded ({}) and was preserved.\nPush failed: {err}\n",
-                            c_res.commit_oid.as_deref().unwrap_or("?")
-                        ),
-                    },
-                    stderr: format!("Error: push failed after local commit: {err}\n"),
-                },
-            }
-        }
-        GitCommands::Merge {
-            source_branch,
-            path,
-            dry_run,
-            yes,
-            format,
-        } => {
-            let plan = match plan_merge(&path, MergeRequest { source_branch }) {
-                Ok(p) => p,
-                Err(err) => return git_err_outcome(err),
-            };
-            if dry_run {
-                return preview_outcome(&build_preview(&plan), format.into());
-            }
-            let approval = match obtain_approval(&plan, yes, "git merge") {
-                Ok(a) => a,
-                Err(o) => return o,
-            };
-            match svc.execute_merge(&plan, &approval) {
-                Ok(res) => result_outcome(&res, format.into()),
-                Err(err) => git_err_outcome(err),
-            }
-        }
-    }
-}
-
-fn preview_outcome(
-    preview: &commit::git_workflow::GitOperationPreview,
-    format: OutputFormat,
-) -> CliOutcome {
-    let stdout = match format {
-        OutputFormat::Json => serde_json::to_string_pretty(preview).unwrap_or_default(),
-        OutputFormat::Text => {
-            let mut out = format!("[dry-run] {}\n", preview.summary);
-            for d in &preview.details {
-                out.push_str(&format!("  {d}\n"));
-            }
-            for w in &preview.warnings {
-                out.push_str(&format!("  warning: {w}\n"));
-            }
-            out
-        }
-    };
-    CliOutcome {
-        exit_code: AppExitCode::Success,
-        stdout,
-        stderr: String::new(),
-    }
-}
-
-fn result_outcome(
-    res: &commit::git_workflow::GitOperationResult,
-    format: OutputFormat,
-) -> CliOutcome {
-    let stdout = match format {
-        OutputFormat::Json => serde_json::to_string_pretty(res).unwrap_or_default(),
-        OutputFormat::Text => {
-            let mut out = format!("{}\n", res.message);
-            for w in &res.warnings {
-                out.push_str(&format!("  warning: {w}\n"));
-            }
-            if let Some(h) = &res.recovery_hint {
-                out.push_str(&format!("  hint: {h}\n"));
-            }
-            out
-        }
-    };
-    CliOutcome {
-        exit_code: AppExitCode::Success,
-        stdout,
-        stderr: String::new(),
-    }
-}
-
-fn git_err_outcome(err: commit::git_workflow::GitOperationError) -> CliOutcome {
-    use commit::git_workflow::GitOperationError;
-    let code = match err {
-        GitOperationError::Cancelled => AppExitCode::Cancelled,
-        GitOperationError::SnapshotChanged(_)
-        | GitOperationError::StaleApproval
-        | GitOperationError::UnmergedIndex => AppExitCode::Invalidated,
-        GitOperationError::ApprovalRequired(_)
-        | GitOperationError::MissingCommitMessage
-        | GitOperationError::EmptyCommitMessage
-        | GitOperationError::InvalidBranch(_)
-        | GitOperationError::MissingRemote(_)
-        | GitOperationError::AmbiguousUpstream(_) => AppExitCode::UsageOrConfigError,
-        _ => AppExitCode::GenerationFailed,
-    };
-    CliOutcome {
-        exit_code: code,
-        stdout: String::new(),
-        stderr: format!("Error: {err}\n"),
-    }
-}
-
 fn load_effective_for_path(
     target_path: &Path,
     overrides: &CliOverrides,
@@ -1098,8 +537,19 @@ fn load_effective_for_path(
         None => None,
     };
 
-    let repo_cfg = match SubprocessGitBackend.capture_snapshot(target_path) {
-        Ok(snap) => load_repo_config(&snap.repo_root).map_err(|e| e.to_string())?,
+    // Resolve repo root cheaply via `rev-parse` instead of capturing the full staged diff.
+    let repo_cfg = match commit::git::runner::run_git_checked(
+        &["rev-parse", "--show-toplevel"],
+        target_path,
+    ) {
+        Ok(bytes) => {
+            let root_str = String::from_utf8_lossy(&bytes).trim().to_string();
+            if root_str.is_empty() {
+                None
+            } else {
+                load_repo_config(Path::new(&root_str)).map_err(|e| e.to_string())?
+            }
+        }
         Err(_) => None,
     };
 

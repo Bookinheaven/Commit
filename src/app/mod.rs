@@ -659,10 +659,11 @@ where
         out.push('\n');
 
         err_out.push_str(&format!(
-            "[{}] model={} validation={:?} convention_compliant={} verified_refs={} review_required={}\n",
+            "[{}] model={} validation={:?} quality_gate={} convention_compliant={} verified_refs={} review_required={}\n",
             cand.candidate_id,
             cand.provider_model_id,
             cand.validation.status,
+            cand.validation.quality_gate_status(),
             cand.validation.convention_compliant,
             cand.validation.verified_evidence_count,
             cand.review_required
@@ -697,6 +698,123 @@ where
         exit_code,
         stdout: out,
         stderr: err_out,
+    }
+}
+
+/// Single source of truth for generation-strategy planning shared by
+/// `commit generate --dry-run-plan`, `commit generate --strategy auto`, and `commit tui`.
+///
+/// Reuses `build_analysis_unit_plan`, `evaluate_preliminary_policy_for_model`,
+/// `compile_context_with_default_estimator`, and `build_dry_run_plan` without
+/// introducing a second planner implementation.
+pub async fn plan_generation_strategy<G, P, S>(
+    git: &G,
+    provider: Option<&P>,
+    probe: S,
+    repo_path: &Path,
+    effective_cfg: &EffectiveConfig,
+    cancel: &CancellationToken,
+    now: SystemTime,
+) -> Result<crate::hierarchical::HierarchicalAnalysisPlan, String>
+where
+    G: GitBackend,
+    P: AiProvider,
+    S: SystemProbe,
+{
+    let snap = git.capture_snapshot(repo_path).map_err(|e| e.to_string())?;
+    let parsed = parse_snapshot_diff(&snap).map_err(|e| e.to_string())?;
+    let analysis = crate::analysis::analyze_staged_changes(git, &snap, &parsed);
+    let limits = crate::hierarchical::HierarchicalBudgetLimits::for_profile(effective_cfg.profile);
+    let unit_plan =
+        crate::hierarchical::build_analysis_unit_plan(&snap, &parsed, &analysis, &limits);
+    let monitor = ResourceMonitor::new(probe);
+    let assessment = monitor.assess_environment(provider, cancel).await;
+    let prelim = crate::policy::evaluate_preliminary_policy_for_model(
+        &effective_cfg.policy_inputs,
+        &assessment,
+        effective_cfg.preferred_model.as_deref(),
+        now,
+    );
+    let env_tokens = estimate_prompt_envelope_tokens(
+        &effective_cfg.convention_rules,
+        &effective_cfg.generation_options,
+        snap.manifest.entries.len().min(32),
+    );
+    // Estimate full diff size using the same conservative ratio as compilation so
+    // truncated/omitted single-pass hunks cannot mask the true need for hierarchical analysis.
+    let uncompiled_est = (parsed.raw_byte_len / crate::context::DEFAULT_CHARS_PER_TOKEN)
+        .max(1)
+        .saturating_add(env_tokens);
+    let est_prompt_tokens = crate::context::compile_context_with_default_estimator(
+        &snap,
+        &parsed,
+        &analysis,
+        &prelim
+            .to_preliminary_budget()
+            .with_prompt_envelope(env_tokens),
+    )
+    .map(|pkg| {
+        let compiled_est = pkg.cost.estimated_input_tokens.saturating_add(env_tokens);
+        if pkg.stats.omitted_hunks > 0 || pkg.stats.partial_hunks > 0 {
+            compiled_est.max(uncompiled_est)
+        } else {
+            compiled_est
+        }
+    })
+    .unwrap_or(uncompiled_est);
+
+    Ok(crate::hierarchical::build_dry_run_plan(
+        &unit_plan,
+        &limits,
+        prelim.pressure_level,
+        prelim.max_estimated_input_tokens,
+        est_prompt_tokens,
+    ))
+}
+
+/// Convert a [`crate::hierarchical::HierarchicalExecutionResult`] into a [`GenerationResult`]
+/// so CLI and TUI display consistent candidate, failure, and coverage diagnostics.
+pub fn hierarchical_into_generation_result(
+    res: crate::hierarchical::HierarchicalExecutionResult,
+) -> GenerationResult {
+    if let Some(generation) = res.final_generation {
+        return generation;
+    }
+    let msg = res
+        .failure_message
+        .unwrap_or_else(|| format!("hierarchical analysis ended in state {:?}", res.final_state));
+    GenerationResult {
+        operation_id: res.operation_id.clone(),
+        snapshot_fingerprint: res.snapshot_fingerprint.clone(),
+        final_state: res.final_state,
+        candidates: Vec::new(),
+        failures: vec![crate::generation::GenerationFailure {
+            candidate_id: None,
+            kind: res.failure_kind.unwrap_or(ExecutionFailureKind::Failed),
+            message: msg,
+            raw_partial_output: res.failed_stage_partial_output,
+            usage: None,
+            metrics: None,
+        }],
+        diagnostics: crate::generation::GenerationDiagnostics {
+            operation_id: res.operation_id,
+            snapshot_fingerprint: res.snapshot_fingerprint,
+            estimation_method: format!(
+                "approx_chars_ceil_div_{}",
+                crate::context::DEFAULT_CHARS_PER_TOKEN
+            ),
+            estimated_input_tokens: res.total_input_tokens,
+            valid_evidence_id_count: 0,
+            candidates_requested: 1,
+            candidates_generated: 0,
+            candidates_failed: 1,
+            duplicate_candidates: 0,
+            notes: res.warnings,
+            context_coverage: None,
+            profile_recovery: res.profile_recovery.map(Box::new),
+        },
+        human_review_required: true,
+        checkpoint_retained: res.checkpoint_retained,
     }
 }
 

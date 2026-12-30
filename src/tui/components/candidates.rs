@@ -208,6 +208,87 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTh
                 theme.warning,
             )));
         }
+        if let Some(cov) = state
+            .last_result
+            .as_ref()
+            .and_then(|r| r.diagnostics.context_coverage.as_ref())
+        {
+            let mut extra = String::new();
+            if let (Some(u), Some(reqs)) = (cov.unit_count, cov.request_count) {
+                extra.push_str(&format!("  ·  Units: {u} | Requests: {reqs}"));
+            }
+            if cov.batch_count > 1 {
+                extra.push_str(&format!(
+                    "  ·  Batches: {}/{} completed ({} failed)",
+                    cov.completed_batches, cov.batch_count, cov.failed_batches
+                ));
+            }
+            if cov.planned_partitions > 0 {
+                extra.push_str(&format!(
+                    "  ·  Partitions: {}/{} analyzed ({} file-aggregated, {} failed)",
+                    cov.analyzed_partitions,
+                    cov.planned_partitions,
+                    cov.aggregated_file_summaries,
+                    cov.failed_partitions
+                ));
+            }
+            if !cov.omission_reasons.is_empty() {
+                extra.push_str(&format!(
+                    "  ·  Reasons: {}",
+                    cov.omission_reasons.join(", ")
+                ));
+            }
+            lines.push(Line::from(vec![
+                Span::styled("Context: ", theme.muted),
+                Span::raw(format!(
+                    "{}/{} files (full: {} | partial: {} | omitted: {})  ·  Hunks: {} included / {} omitted  ·  Strategy: {}",
+                    cov.full_files + cov.partial_files,
+                    cov.total_files,
+                    cov.full_files,
+                    cov.partial_files,
+                    cov.omitted_files,
+                    cov.included_hunks,
+                    cov.omitted_hunks,
+                    cov.strategy
+                )),
+            ]));
+            if cov.primary_files_total > 0 {
+                let omitted_note = if cov.omitted_primary_files.is_empty() {
+                    String::new()
+                } else {
+                    format!("  [{}]", cov.omitted_primary_files.join(", "))
+                };
+                lines.push(Line::from(vec![
+                    Span::styled("Primary: ", theme.muted),
+                    Span::styled(
+                        format!(
+                            "{} full | {} partial | {} omitted of {} source/config file(s){omitted_note}",
+                            cov.primary_files_full,
+                            cov.primary_files_partial,
+                            cov.primary_files_omitted,
+                            cov.primary_files_total
+                        ),
+                        if cov.primary_files_omitted > 0 {
+                            theme.warning
+                        } else {
+                            theme.muted
+                        },
+                    ),
+                ]));
+            }
+            if !extra.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    extra.trim_start_matches("  ·  ").to_string(),
+                    theme.muted,
+                )));
+            }
+            if cov.omitted_hunks > 0 && cov.strategy == "SinglePass" {
+                lines.push(Line::from(Span::styled(
+                    "ℹ advisory: some hunks were omitted under single-pass budget (use --strategy hierarchical for broader coverage)",
+                    theme.muted,
+                )));
+            }
+        }
         if !cand.evidence_references.is_empty() {
             let refs: Vec<String> = cand
                 .evidence_references
@@ -221,7 +302,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTh
                 })
                 .collect();
             lines.push(Line::from(vec![
-                Span::styled("Evidence: ", theme.muted),
+                Span::styled("Cited evidence: ", theme.muted),
                 Span::raw(refs.join(", ")),
             ]));
         }

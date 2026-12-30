@@ -298,7 +298,7 @@ pub fn render_error(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: 
         Layout::vertical([Constraint::Min(4), Constraint::Length(0)]).split(area)
     };
 
-    let lines = vec![
+    let mut lines = vec![
         Line::from(vec![
             Span::styled(" ✖ ", theme.badge_err),
             Span::raw(" "),
@@ -311,12 +311,103 @@ pub fn render_error(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: 
                 .as_deref()
                 .unwrap_or("An unexpected error occurred."),
         ),
-        Line::from(""),
-        Line::from(Span::styled(
+    ];
+
+    if let Some(rec) = state
+        .last_result
+        .as_ref()
+        .and_then(|r| r.diagnostics.profile_recovery.as_ref())
+    {
+        lines.push(Line::from(""));
+        let summary_line = match rec.limiting_reason.as_deref() {
+            Some("cumulative_input_tokens") => format!(
+                "Estimated input ({}) exceeds {:?} cumulative input budget ({}) across {} analysis units.",
+                rec.estimated_input_tokens.unwrap_or(0),
+                rec.current_profile,
+                rec.current_input_budget.unwrap_or(0),
+                rec.required_units
+            ),
+            Some("cumulative_output_tokens") => format!(
+                "Estimated output ({}) exceeds {:?} cumulative output budget ({}) across {} analysis units.",
+                rec.estimated_output_tokens.unwrap_or(0),
+                rec.current_profile,
+                rec.current_output_budget.unwrap_or(0),
+                rec.required_units
+            ),
+            Some("operation_deadline") => format!(
+                "Estimated workload duration exceeds {:?} operation deadline across {} analysis units.",
+                rec.current_profile, rec.required_units
+            ),
+            Some("critical_pressure") => {
+                "Critical resource pressure leaves zero batch capacity for execution.".to_string()
+            }
+            _ => format!(
+                "Generation requires {} analysis units. {:?} supports a maximum of {}.",
+                rec.required_units, rec.current_profile, rec.current_max_units
+            ),
+        };
+        lines.push(Line::from(Span::styled(summary_line, theme.warning)));
+        if !rec.profile_matrix.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "Profile    Effective In   Est. In   Units   Result",
+                theme.muted,
+            )));
+            for row in &rec.profile_matrix {
+                let row_style = if row.fits { theme.accent } else { theme.muted };
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "{:<9}  {:>12}  {:>8}  {:>5}   {}",
+                        format!("{:?}", row.profile),
+                        row.effective_input_budget,
+                        row.estimated_input_tokens,
+                        row.required_units,
+                        row.verdict
+                    ),
+                    row_style,
+                )));
+            }
+        }
+        if let Some(alt) = rec.alternatives.first() {
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "Available action: Switch to {:?} for this generation (one-time override; saved config unchanged)",
+                    alt.profile
+                ),
+                theme.accent,
+            )));
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "Estimated analysis units: {}  ·  Estimated provider requests: {}  ·  Max units: {} (higher compute)",
+                    rec.required_units, alt.estimated_request_count, alt.max_analysis_units
+                ),
+                theme.muted,
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "Next: press s to switch to {:?} and retry, r to retry, m to switch models, R to inspect checkpoints, or Esc to go back.",
+                    alt.profile
+                ),
+                theme.muted,
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                "No configured profile (Simple/Balanced/Quality) fits this workload within current token, sequential-batch, or resource limits.",
+                theme.error,
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "Next: press r to retry, m to switch models, R to inspect checkpoints, or Esc to go back.",
+                theme.muted,
+            )));
+        }
+    } else {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
             "Next: press r to retry, m to switch models, R to inspect checkpoints, or Esc to go back.",
             theme.muted,
-        )),
-    ];
+        )));
+    }
 
     let block = Block::default()
         .title(" Diagnostics ")
@@ -514,6 +605,33 @@ pub fn render_recovery(frame: &mut Frame<'_>, area: Rect, state: &TuiState, them
                 Span::styled("Next stage:  ", theme.muted),
                 Span::raw(cp.pending_or_interrupted_label.clone()),
             ]),
+        ];
+        let mut lines = lines;
+        if let Some(b) = &cp.batch_summary_label {
+            lines.push(Line::from(vec![
+                Span::styled("Batches:     ", theme.muted),
+                Span::raw(b.clone()),
+            ]));
+        }
+        if let Some(p) = &cp.partition_summary_label {
+            lines.push(Line::from(vec![
+                Span::styled("Partitions:  ", theme.muted),
+                Span::raw(p.clone()),
+            ]));
+        }
+        if let Some(u) = &cp.usage_summary_label {
+            lines.push(Line::from(vec![
+                Span::styled("Usage:       ", theme.muted),
+                Span::raw(u.clone()),
+            ]));
+        }
+        if let Some(i) = &cp.interruption_label {
+            lines.push(Line::from(vec![
+                Span::styled("Pause cause: ", theme.muted),
+                Span::styled(i.clone(), theme.warning),
+            ]));
+        }
+        lines.extend([
             Line::from(""),
             Line::from(Span::styled(
                 "Note: resuming revalidates checksum, schema, repo, snapshot, model, and policy.",
@@ -523,7 +641,7 @@ pub fn render_recovery(frame: &mut Frame<'_>, area: Rect, state: &TuiState, them
                 "Interrupted inference restarts from the beginning of its stage.",
                 theme.muted,
             )),
-        ];
+        ]);
 
         let detail_block = Block::default()
             .title(" Checkpoint Details ")

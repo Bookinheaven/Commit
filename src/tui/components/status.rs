@@ -82,13 +82,31 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTh
             ("Esc", "Back"),
             ("q", "Quit"),
         ],
-        TuiScreen::Error => &[
-            ("r", "Retry"),
-            ("R", "Recovery"),
-            ("m", "Models"),
-            ("Esc", "Back"),
-            ("q", "Quit"),
-        ],
+        TuiScreen::Error => {
+            if state
+                .last_result
+                .as_ref()
+                .and_then(|r| r.diagnostics.profile_recovery.as_ref())
+                .is_some_and(|rec| !rec.alternatives.is_empty())
+            {
+                &[
+                    ("s", "Switch Profile"),
+                    ("r", "Retry"),
+                    ("R", "Recovery"),
+                    ("m", "Models"),
+                    ("Esc", "Back"),
+                    ("q", "Quit"),
+                ]
+            } else {
+                &[
+                    ("r", "Retry"),
+                    ("R", "Recovery"),
+                    ("m", "Models"),
+                    ("Esc", "Back"),
+                    ("q", "Quit"),
+                ]
+            }
+        }
         TuiScreen::Help => &[("Esc/?/q", "Close")],
     };
 

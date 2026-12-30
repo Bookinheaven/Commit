@@ -8,8 +8,8 @@ use crate::config::{EffectiveConfig, default_checkpoint_dir};
 use crate::diff::parse_snapshot_diff;
 use crate::environment::{LocalSystemProbe, collect_ollama_environment};
 use crate::generation::{
-    GenerationRequest, GenerationResult, estimate_prompt_envelope_tokens, generate_candidates,
-    resume_candidate_generation,
+    GenerationRequest, GenerationResult, ValidationStatus, estimate_prompt_envelope_tokens,
+    generate_candidates, resume_candidate_generation,
 };
 use crate::git::{GitBackend, HeadState, SubprocessGitBackend};
 use crate::provider::{OllamaConfig, OllamaProvider};
@@ -503,10 +503,20 @@ fn handle_ui_action<C: ClipboardBackend>(
                 return;
             }
             let push_after = matches!(action, UiAction::RequestGitCommitPush);
-            let Some(msg) = state.format_selected_message() else {
+            let Some(cand) = state.selected_candidate() else {
                 state.set_banner(BannerKind::Warning, "No candidate selected to commit.");
                 return;
             };
+            if let Err(msg) = check_candidate_commit_gate(cand) {
+                let kind = if cand.validation.status == ValidationStatus::Invalid {
+                    BannerKind::Error
+                } else {
+                    BannerKind::Warning
+                };
+                state.set_banner(kind, msg);
+                return;
+            }
+            let msg = cand.message.format_plain();
             match crate::git_workflow::plan_commit(
                 repo_path,
                 crate::git_workflow::CommitRequest {
@@ -660,10 +670,43 @@ fn handle_ui_action<C: ClipboardBackend>(
             }
         }
         UiAction::CancelFeedback => state.cancel_feedback_input(),
-        UiAction::StartGeneration | UiAction::Regenerate | UiAction::SubmitFeedback => {
+        UiAction::StartGeneration
+        | UiAction::Regenerate
+        | UiAction::SubmitFeedback
+        | UiAction::SwitchProfileAndRetry => {
             if state.active_generation {
                 return;
             }
+            let one_time_override = if matches!(action, UiAction::SwitchProfileAndRetry) {
+                let alt = state
+                    .last_result
+                    .as_ref()
+                    .and_then(|r| r.diagnostics.profile_recovery.as_ref())
+                    .and_then(|rec| rec.alternatives.first())
+                    .map(|a| a.profile);
+                let Some(next_profile) = alt else {
+                    state.set_banner(
+                        BannerKind::Warning,
+                        "No compatible profile alternative is available for this plan.",
+                    );
+                    return;
+                };
+                state.one_time_profile_override = Some(next_profile);
+                state.profile = next_profile;
+                state.set_banner(
+                    BannerKind::Info,
+                    format!(
+                        "Using {next_profile:?} for this generation only (saved default {:?} unchanged).",
+                        state.default_profile
+                    ),
+                );
+                Some(next_profile)
+            } else {
+                // Restore default profile on normal retries/new runs (one-time override only).
+                state.one_time_profile_override = None;
+                state.profile = state.default_profile;
+                None
+            };
             // From Review, pressing `r` opens optional multiline feedback entry first.
             if matches!(action, UiAction::Regenerate)
                 && state.screen == TuiScreen::Review
@@ -698,6 +741,10 @@ fn handle_ui_action<C: ClipboardBackend>(
             };
 
             let mut cfg = effective_cfg.clone();
+            if let Some(override_profile) = one_time_override {
+                cfg.profile = override_profile;
+                cfg.policy_inputs.global_prefs.profile = Some(override_profile);
+            }
             if let Some(sel) = &state.selected_model {
                 cfg.preferred_model = Some(sel.clone());
             }
@@ -767,39 +814,91 @@ fn handle_ui_action<C: ClipboardBackend>(
                         .unwrap_or(Duration::ZERO)
                         .as_millis()
                 );
-                let primary_task = TaskRequirements::for_purpose(TaskPurpose::PrimaryGenerator);
-                let mut sup_cfg = SupervisorConfig::new(primary_task.clone());
-                sup_cfg.policy_inputs = cfg.policy_inputs.clone();
-                sup_cfg.overall_deadline = cfg.request_timeout;
-                sup_cfg.prompt_envelope_tokens = estimate_prompt_envelope_tokens(
-                    &cfg.convention_rules,
-                    &cfg.generation_options,
-                    staged_file_count,
-                );
-                sup_cfg.routing_preferences.pinned_model = cfg.preferred_model.clone();
+                // Consult the shared dry-run planner for initial generations (feedback
+                // regeneration remains focused single-pass revision).
+                let use_hierarchical =
+                    if cfg.generation_options.revision.is_none() && cfg.preferred_model.is_some() {
+                        match crate::app::plan_generation_strategy(
+                            &SubprocessGitBackend,
+                            Some(&provider),
+                            LocalSystemProbe,
+                            &repo_buf,
+                            &cfg,
+                            &controls_bg.operation_token(),
+                            now,
+                        )
+                        .await
+                        {
+                            Ok(p) => p.strategy
+                                == crate::hierarchical::ProcessingStrategy::HierarchicalSequential,
+                            Err(err) => {
+                                let _ = res_tx.send(make_init_error_result(
+                                    &op_id,
+                                    cfg.generation_options.candidate_count,
+                                    format!("generation planning failed: {err}"),
+                                ));
+                                return;
+                            }
+                        }
+                    } else {
+                        false
+                    };
 
-                let supervisor = ExecutionSupervisor::new(
-                    SubprocessGitBackend,
-                    provider,
-                    crate::environment::ResourceMonitor::new(LocalSystemProbe),
-                    store_opt,
-                    sup_cfg,
-                );
-                let gen_req = GenerationRequest {
-                    operation_id: op_id,
-                    convention_rules: cfg.convention_rules.clone(),
-                    options: cfg.generation_options.clone(),
-                    task_requirements: primary_task,
+                let result = if use_hierarchical {
+                    let model_id = cfg.preferred_model.clone().unwrap_or_default();
+                    let svc = crate::hierarchical::HierarchicalAnalysisService::new(
+                        SubprocessGitBackend,
+                        provider,
+                        crate::environment::ResourceMonitor::new(LocalSystemProbe),
+                        store_opt,
+                    );
+                    let h_req = crate::hierarchical::HierarchicalAnalysisRequest {
+                        operation_id: op_id,
+                        model_id,
+                        convention_rules: cfg.convention_rules.clone(),
+                        options: cfg.generation_options.clone(),
+                        limits: crate::hierarchical::HierarchicalBudgetLimits::for_profile(
+                            cfg.profile,
+                        ),
+                        policy_inputs: cfg.policy_inputs.clone(),
+                    };
+                    let h_res = svc.execute(&repo_buf, &h_req, &controls_bg, now).await;
+                    crate::app::hierarchical_into_generation_result(h_res)
+                } else {
+                    let primary_task = TaskRequirements::for_purpose(TaskPurpose::PrimaryGenerator);
+                    let mut sup_cfg = SupervisorConfig::new(primary_task.clone());
+                    sup_cfg.policy_inputs = cfg.policy_inputs.clone();
+                    sup_cfg.overall_deadline = cfg.request_timeout;
+                    sup_cfg.prompt_envelope_tokens = estimate_prompt_envelope_tokens(
+                        &cfg.convention_rules,
+                        &cfg.generation_options,
+                        staged_file_count,
+                    );
+                    sup_cfg.routing_preferences.pinned_model = cfg.preferred_model.clone();
+
+                    let supervisor = ExecutionSupervisor::new(
+                        SubprocessGitBackend,
+                        provider,
+                        crate::environment::ResourceMonitor::new(LocalSystemProbe),
+                        store_opt,
+                        sup_cfg,
+                    );
+                    let gen_req = GenerationRequest {
+                        operation_id: op_id,
+                        convention_rules: cfg.convention_rules.clone(),
+                        options: cfg.generation_options.clone(),
+                        task_requirements: primary_task,
+                    };
+                    generate_candidates(
+                        &supervisor,
+                        &repo_buf,
+                        &gen_req,
+                        &controls_bg,
+                        Some(&ev_tx),
+                        now,
+                    )
+                    .await
                 };
-                let result = generate_candidates(
-                    &supervisor,
-                    &repo_buf,
-                    &gen_req,
-                    &controls_bg,
-                    Some(&ev_tx),
-                    now,
-                )
-                .await;
                 let _ = res_tx.send(result);
             });
 
@@ -975,6 +1074,37 @@ fn scan_checkpoints(
         .iter()
         .map(TuiCheckpointItem::from_inspection)
         .collect()
+}
+
+/// Enforce the candidate quality gate before allowing a generated candidate
+/// into the human-approved Git commit preview workflow.
+///
+/// Advisory warnings (`CleanWithAdvisories`) remain permitted; `Invalid` and
+/// `NeedsRevision` candidates must be revised before committing via the TUI
+/// (manual copy with `c` remains available).
+pub fn check_candidate_commit_gate(
+    cand: &crate::generation::CommitMessageCandidate,
+) -> Result<(), String> {
+    if cand.validation.status == ValidationStatus::Invalid {
+        return Err(
+            "Cannot commit an invalid candidate — press r to revise with feedback (or c to copy manually)."
+                .to_string(),
+        );
+    }
+    if cand.validation.needs_revision() {
+        let codes: Vec<&str> = cand
+            .validation
+            .quality_gate_blocking_warnings()
+            .iter()
+            .map(|w| w.code)
+            .take(2)
+            .collect();
+        return Err(format!(
+            "Candidate requires revision [{}] — press r to revise before committing (or c to copy manually).",
+            codes.join(", ")
+        ));
+    }
+    Ok(())
 }
 
 fn make_init_error_result(
