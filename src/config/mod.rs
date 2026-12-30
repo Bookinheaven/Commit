@@ -13,7 +13,11 @@ use crate::environment::sanitize_text;
 use crate::generation::{
     CommitConvention, CommitConventionRules, GenerationOptions, MAX_CANDIDATE_COUNT, MessageStyle,
 };
-use crate::policy::{EffectivePolicyInputs, HardSafetyLimits, PolicyPreferences, ResourceProfile};
+use crate::policy::{
+    CustomWorkloadLimits, EffectivePolicyInputs, HardSafetyLimits, PolicyPreferences,
+    ResolvedWorkloadLimits, ResourceProfile, WorkloadMode, WorkloadSafetyCeilings,
+    resolve_workload_limits,
+};
 use crate::provider::{DEFAULT_OLLAMA_ENDPOINT, validate_loopback_endpoint};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -219,6 +223,27 @@ impl LimitsConfig {
     }
 }
 
+/// Schema-versioned workload policy configuration (`[workload]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkloadConfig {
+    #[serde(default)]
+    pub mode: WorkloadMode,
+    #[serde(default)]
+    pub extended: Option<CustomWorkloadLimits>,
+    #[serde(default)]
+    pub custom: Option<CustomWorkloadLimits>,
+}
+
+/// Optional tighten-only workload overrides allowed in `.commit.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepoWorkloadConfig {
+    pub mode: Option<WorkloadMode>,
+    pub extended: Option<CustomWorkloadLimits>,
+    pub custom: Option<CustomWorkloadLimits>,
+}
+
 /// Schema-versioned global user configuration (`config.toml`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -230,6 +255,8 @@ pub struct GlobalConfig {
     pub generation: GenerationConfig,
     #[serde(default)]
     pub limits: LimitsConfig,
+    #[serde(default)]
+    pub workload: WorkloadConfig,
 }
 
 impl Default for GlobalConfig {
@@ -241,6 +268,7 @@ impl Default for GlobalConfig {
             convention: ConventionConfig::default(),
             generation: GenerationConfig::default(),
             limits: LimitsConfig::default(),
+            workload: WorkloadConfig::default(),
         }
     }
 }
@@ -258,6 +286,8 @@ pub struct RepoConfig {
     pub convention: Option<ConventionConfig>,
     pub generation: Option<PartialGenerationConfig>,
     pub limits: Option<LimitsConfig>,
+    #[serde(default)]
+    pub workload: Option<RepoWorkloadConfig>,
 }
 
 /// Explicit command-line overrides applied subject to `HardSafetyLimits`.
@@ -269,6 +299,9 @@ pub struct CliOverrides {
     pub message_style: Option<MessageStyle>,
     pub developer_context: Option<String>,
     pub convention: Option<CommitConvention>,
+    pub workload_mode: Option<WorkloadMode>,
+    pub custom_workload: Option<CustomWorkloadLimits>,
+    pub approve_extended_workload: bool,
 }
 
 /// Resolved effective configuration ready for application execution.
@@ -276,6 +309,8 @@ pub struct CliOverrides {
 pub struct EffectiveConfig {
     pub schema_version: u32,
     pub profile: ResourceProfile,
+    pub workload: ResolvedWorkloadLimits,
+    pub approve_extended_workload: bool,
     pub provider_name: String,
     pub provider_endpoint: String,
     pub connect_timeout: Duration,
@@ -295,6 +330,12 @@ pub struct EffectiveConfig {
 pub struct SanitizedConfigView {
     pub schema_version: u32,
     pub profile: ResourceProfile,
+    pub workload_mode: WorkloadMode,
+    pub workload_max_input_tokens: u64,
+    pub workload_max_output_tokens: u64,
+    pub workload_max_duration_secs: u64,
+    pub workload_max_analysis_units: usize,
+    pub workload_max_batches: usize,
     pub provider_name: String,
     pub provider_endpoint: String,
     pub connect_timeout_secs: u64,
@@ -337,6 +378,12 @@ impl EffectiveConfig {
         SanitizedConfigView {
             schema_version: self.schema_version,
             profile: self.profile,
+            workload_mode: self.workload.mode,
+            workload_max_input_tokens: self.workload.max_input_tokens,
+            workload_max_output_tokens: self.workload.max_output_tokens,
+            workload_max_duration_secs: self.workload.max_duration_secs,
+            workload_max_analysis_units: self.workload.max_analysis_units,
+            workload_max_batches: self.workload.max_batches,
             provider_name: self.provider_name.clone(),
             provider_endpoint: self.provider_endpoint.clone(),
             connect_timeout_secs: self.connect_timeout.as_secs(),
@@ -704,6 +751,70 @@ pub fn resolve_effective_config(
         _ => global_profile,
     };
 
+    // Resolve independent workload policy (`Standard` default; `.commit.toml` may only tighten).
+    let base_mode = cli.workload_mode.unwrap_or(base.workload.mode);
+    let mut workload_mode = base_mode;
+    if let Some(rc) = &repo_cfg
+        && let Some(rw) = &rc.workload
+        && let Some(rm) = rw.mode
+    {
+        if rm != WorkloadMode::Standard && base_mode == WorkloadMode::Standard {
+            warnings.push(
+                "repository config attempted to enable Extended/Custom workload mode; ignored for safety"
+                    .to_string(),
+            );
+        } else if rm == WorkloadMode::Standard && cli.workload_mode.is_none() {
+            workload_mode = WorkloadMode::Standard;
+        }
+    }
+    let workload_overrides = match workload_mode {
+        WorkloadMode::Standard => cli.custom_workload.as_ref(),
+        WorkloadMode::Extended => cli
+            .custom_workload
+            .as_ref()
+            .or(base.workload.extended.as_ref()),
+        WorkloadMode::Custom => cli
+            .custom_workload
+            .as_ref()
+            .or(base.workload.custom.as_ref()),
+    };
+    let workload_ceilings = WorkloadSafetyCeilings::default();
+    let mut workload = resolve_workload_limits(
+        workload_mode,
+        effective_profile,
+        workload_overrides,
+        &workload_ceilings,
+    )
+    .map_err(|e| ConfigError::InvalidValue(e.to_string()))?;
+    // Allow repo `[workload]` to tighten limits strictly downward (never raise).
+    if let Some(rc) = &repo_cfg
+        && let Some(rw) = &rc.workload
+        && let Some(rl) = match workload.mode {
+            WorkloadMode::Extended => rw.extended.as_ref(),
+            WorkloadMode::Custom => rw.custom.as_ref(),
+            WorkloadMode::Standard => None,
+        }
+    {
+        if let Some(v) = rl.max_input_tokens {
+            workload.max_input_tokens = workload.max_input_tokens.min(v.max(1));
+        }
+        if let Some(v) = rl.max_output_tokens {
+            workload.max_output_tokens = workload.max_output_tokens.min(v.max(1));
+        }
+        if let Some(v) = rl.max_duration_seconds {
+            workload.max_duration_secs = workload.max_duration_secs.min(v.max(1));
+        }
+        if let Some(v) = rl.max_analysis_units {
+            workload.max_analysis_units = workload.max_analysis_units.min(v.max(1));
+        }
+        if let Some(v) = rl.max_batches {
+            workload.max_batches = workload.max_batches.min(v.max(1));
+        }
+        if let Some(v) = rl.max_requests {
+            workload.max_requests = workload.max_requests.min(v.max(1));
+        }
+    }
+
     let policy_inputs = EffectivePolicyInputs {
         hard_limits,
         global_prefs,
@@ -713,6 +824,8 @@ pub fn resolve_effective_config(
     Ok(EffectiveConfig {
         schema_version: CONFIG_SCHEMA_VERSION,
         profile: effective_profile,
+        workload,
+        approve_extended_workload: cli.approve_extended_workload,
         provider_name: base.provider.provider,
         provider_endpoint: base.provider.endpoint,
         connect_timeout: Duration::from_secs(base.provider.connect_timeout_secs),

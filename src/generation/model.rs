@@ -611,6 +611,9 @@ pub struct ProfileRecoveryInfo {
     pub current_output_budget: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub profile_matrix: Vec<ProfileCompatibilityEntry>,
+    /// Optional explicit `Extended` approval preview surfaced when `Standard` cannot fit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extended_approval_preview: Option<crate::policy::WorkloadApprovalPreview>,
 }
 
 /// Non-sensitive operational diagnostics for a generation run.

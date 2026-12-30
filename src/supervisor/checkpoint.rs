@@ -73,6 +73,30 @@ pub struct CheckpointExecutionMetadata {
     pub interruption_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interruption_reason: Option<String>,
+    /// Workload mode active when this checkpoint was persisted (`standard` / `extended` / `custom`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_mode: Option<String>,
+    /// Explicit approved workload envelope bound to this checkpoint (survives restart/resume).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_envelope: Option<crate::policy::WorkloadEnvelope>,
+    /// BLAKE3 fingerprint of the exact unit/partition plan (invalidates stale plans safely).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_plan_fingerprint: Option<String>,
+    /// Persisted bounded group-synthesis slot bullets (`slot_index -> bullet_text`) for resume.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub completed_synthesis_slots: std::collections::BTreeMap<usize, String>,
+    /// Persisted Stage-A slot-ID-keyed bullets (`slot_id -> bullet_text`) for strict resume.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub completed_synthesis_by_slot_id: std::collections::BTreeMap<String, String>,
+    /// Persisted Stage-B final synthesis header JSON so resuming corrections never replays Stage B.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_stage_b_header: Option<String>,
+    /// Persisted validated slot corrections (`slot_id -> corrected_bullet`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub completed_corrected_slots: std::collections::BTreeMap<String, String>,
+    /// Stable slot IDs whose bounded correction chunk has already finished (prevents replay).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub attempted_correction_slot_ids: std::collections::BTreeSet<String>,
 }
 
 /// Minimal recoverable checkpoint payload (no raw diffs, prompts, or repo path).
