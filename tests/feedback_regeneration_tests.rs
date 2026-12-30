@@ -785,6 +785,8 @@ fn tui_feedback_multiline_editing_cancel_append_and_rendering() {
             candidates_failed: 0,
             duplicate_candidates: 0,
             notes: Vec::new(),
+            context_coverage: None,
+            profile_recovery: None,
         },
         human_review_required: true,
         checkpoint_retained: false,

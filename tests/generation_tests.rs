@@ -829,7 +829,7 @@ fn test_27_schema_constrains_evidence_ids_to_catalog() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    let expected: Vec<&str> = built.evidence_catalog.ids().collect();
+    let expected: Vec<&str> = built.evidence_catalog.prioritized_ids();
     assert_eq!(enum_vals, expected);
     assert!(built.user_message.contains("example_subject:"));
     assert!(built.user_message.contains("footers_rule:"));

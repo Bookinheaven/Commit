@@ -9,9 +9,11 @@ pub mod validator;
 
 pub use model::{
     CandidateValidation, CommitConvention, CommitConventionRules, CommitMessage, CommitMessageBody,
-    CommitMessageCandidate, CommitMessageFooter, EvidenceReference, GenerationDiagnostics,
-    GenerationFailure, GenerationOptions, GenerationRequest, GenerationResult, MessageStyle,
-    RevisionContext, ValidationIssue, ValidationSeverity, ValidationStatus, ValidationWarning,
+    CommitMessageCandidate, CommitMessageFooter, ContextCoverageSummary, EvidenceReference,
+    GenerationDiagnostics, GenerationFailure, GenerationOptions, GenerationRequest,
+    GenerationResult, MessageStyle, ProfileAlternative, ProfileCompatibilityEntry,
+    ProfileRecoveryInfo, RevisionContext, ValidationIssue, ValidationSeverity, ValidationStatus,
+    ValidationWarning,
 };
 pub use parser::{ParsedCandidatePayload, ResponseParseError, parse_candidate_response};
 pub use prompt::{

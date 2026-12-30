@@ -52,6 +52,8 @@ where
         candidates_failed: 1,
         duplicate_candidates: 0,
         notes,
+        context_coverage: None,
+        profile_recovery: None,
     };
 
     if requested == 0 || requested > MAX_CANDIDATE_COUNT {
@@ -105,6 +107,7 @@ where
     let mut est_method = "unknown".to_string();
     let mut est_tokens = 0u64;
     let mut valid_ev_count = 0usize;
+    let mut context_coverage_summary: Option<Box<crate::generation::ContextCoverageSummary>> = None;
     let mut last_state = OperationState::Created;
     let mut any_checkpoint_retained = false;
     let mut notes = Vec::new();
@@ -185,6 +188,14 @@ where
 
         let catalog = EvidenceCatalog::from_context_package(&prepared.context_package);
         valid_ev_count = catalog.len();
+        if idx == 0 {
+            context_coverage_summary = Some(Box::new(
+                crate::generation::ContextCoverageSummary::from_context_package(
+                    &prepared.context_package,
+                    "SinglePass",
+                ),
+            ));
+        }
 
         let exec_res = supervisor
             .execute(&mut prepared, &factory, controls, events, now)
@@ -439,6 +450,8 @@ where
         candidates_failed: failures.len(),
         duplicate_candidates: duplicate_count,
         notes,
+        context_coverage: context_coverage_summary,
+        profile_recovery: None,
     };
 
     GenerationResult {
@@ -477,7 +490,7 @@ where
                        fp: String,
                        retained: bool| GenerationResult {
         operation_id: operation_id.to_string(),
-        snapshot_fingerprint: fp,
+        snapshot_fingerprint: fp.clone(),
         final_state: state,
         candidates: Vec::new(),
         failures: vec![GenerationFailure {
@@ -490,7 +503,7 @@ where
         }],
         diagnostics: GenerationDiagnostics {
             operation_id: operation_id.to_string(),
-            snapshot_fingerprint: String::new(),
+            snapshot_fingerprint: fp,
             estimation_method: "none".to_string(),
             estimated_input_tokens: 0,
             valid_evidence_id_count: 0,
@@ -499,6 +512,8 @@ where
             candidates_failed: 1,
             duplicate_candidates: 0,
             notes: vec!["resumed via checkpoint supervisor".to_string()],
+            context_coverage: None,
+            profile_recovery: None,
         },
         human_review_required: true,
         checkpoint_retained: retained,
@@ -554,7 +569,7 @@ where
     if exec_res.final_state != OperationState::Completed {
         return GenerationResult {
             operation_id: exec_res.operation_id,
-            snapshot_fingerprint: expected_fp,
+            snapshot_fingerprint: expected_fp.clone(),
             final_state: exec_res.final_state,
             candidates: Vec::new(),
             failures: vec![GenerationFailure {
@@ -580,7 +595,7 @@ where
             }],
             diagnostics: GenerationDiagnostics {
                 operation_id: operation_id.to_string(),
-                snapshot_fingerprint: String::new(),
+                snapshot_fingerprint: expected_fp,
                 estimation_method: "none".to_string(),
                 estimated_input_tokens: 0,
                 valid_evidence_id_count: 0,
@@ -589,6 +604,8 @@ where
                 candidates_failed: 1,
                 duplicate_candidates: 0,
                 notes: exec_res.diagnostics,
+                context_coverage: None,
+                profile_recovery: None,
             },
             human_review_required: true,
             checkpoint_retained: exec_res.checkpoint_retained,
@@ -685,7 +702,7 @@ where
                 diagnostics: GenerationDiagnostics {
                     operation_id: operation_id.to_string(),
                     snapshot_fingerprint: expected_fp,
-                    estimation_method: context_package.cost.estimation_method,
+                    estimation_method: context_package.cost.estimation_method.clone(),
                     estimated_input_tokens: context_package.cost.estimated_input_tokens,
                     valid_evidence_id_count: catalog.len(),
                     candidates_requested: 1,
@@ -693,6 +710,13 @@ where
                     candidates_failed: 0,
                     duplicate_candidates: 0,
                     notes: exec_res.diagnostics,
+                    context_coverage: Some(Box::new(
+                        crate::generation::ContextCoverageSummary::from_context_package(
+                            &context_package,
+                            "SinglePass",
+                        ),
+                    )),
+                    profile_recovery: None,
                 },
                 human_review_required: true,
                 checkpoint_retained: exec_res.checkpoint_retained,
@@ -714,7 +738,7 @@ where
             diagnostics: GenerationDiagnostics {
                 operation_id: operation_id.to_string(),
                 snapshot_fingerprint: expected_fp,
-                estimation_method: context_package.cost.estimation_method,
+                estimation_method: context_package.cost.estimation_method.clone(),
                 estimated_input_tokens: context_package.cost.estimated_input_tokens,
                 valid_evidence_id_count: catalog.len(),
                 candidates_requested: 1,
@@ -722,6 +746,13 @@ where
                 candidates_failed: 1,
                 duplicate_candidates: 0,
                 notes: exec_res.diagnostics,
+                context_coverage: Some(Box::new(
+                    crate::generation::ContextCoverageSummary::from_context_package(
+                        &context_package,
+                        "SinglePass",
+                    ),
+                )),
+                profile_recovery: None,
             },
             human_review_required: true,
             checkpoint_retained: exec_res.checkpoint_retained,

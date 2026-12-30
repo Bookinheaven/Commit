@@ -274,7 +274,15 @@ pub const QUALITY_GATE_BLOCKING_WARNING_CODES: &[&str] = &[
     "type_file_mismatch",
     "ungrounded_scope",
     "bullet_repeats_overview",
+    "breaking_footer_repeats_overview",
     "overview_repeats_subject",
+    "overview_concatenates_bullets",
+    "subject_repeats_type",
+    "generic_bullet",
+    "cross_slot_anchor_mismatch",
+    "copied_generic_purpose",
+    "relationship_noise_in_body",
+    "internal_metadata_leak",
     "duplicate_subject_in_body",
     "unsupported_test_claim",
     "unsupported_compiler_claim",
@@ -389,7 +397,7 @@ impl Default for GenerationOptions {
             candidate_count: 1,
             message_style: MessageStyle::Detailed,
             include_body: true,
-            temperature: Some(0.2),
+            temperature: Some(0.1),
             developer_context: None,
             revision: None,
         }
@@ -416,6 +424,195 @@ pub struct GenerationFailure {
     pub metrics: Option<ProviderMetrics>,
 }
 
+/// Compact coverage summary exposed in diagnostics and the TUI alongside cited evidence.
+///
+/// Clearly distinguishes what was **present in the context** from which IDs the model
+/// chose to cite in `evidence_ids`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextCoverageSummary {
+    pub total_files: usize,
+    pub full_files: usize,
+    pub partial_files: usize,
+    pub omitted_files: usize,
+    pub included_hunks: usize,
+    pub omitted_hunks: usize,
+    pub strategy: String,
+    pub source_files_present: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omission_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_count: Option<usize>,
+    /// Primary (non-test, non-doc, non-lockfile) file counts distinguishing substantive
+    /// implementation coverage from total file/hunk counts.
+    #[serde(default)]
+    pub primary_files_total: usize,
+    #[serde(default)]
+    pub primary_files_full: usize,
+    #[serde(default)]
+    pub primary_files_partial: usize,
+    #[serde(default)]
+    pub primary_files_omitted: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted_primary_files: Vec<String>,
+    /// Sub-file partition diagnostics for hierarchical runs (0 when no sub-file partitioning occurred).
+    #[serde(default)]
+    pub planned_partitions: usize,
+    #[serde(default)]
+    pub analyzed_partitions: usize,
+    #[serde(default)]
+    pub failed_partitions: usize,
+    #[serde(default)]
+    pub aggregated_file_summaries: usize,
+    /// Multi-batch sequential execution diagnostics (0/1 for single-batch).
+    #[serde(default)]
+    pub batch_count: usize,
+    #[serde(default)]
+    pub completed_batches: usize,
+    #[serde(default)]
+    pub failed_batches: usize,
+}
+
+impl ContextCoverageSummary {
+    /// Build a coverage summary directly from a compiled [`crate::context::ContextPackage`].
+    pub fn from_context_package(
+        package: &crate::context::ContextPackage,
+        strategy: impl Into<String>,
+    ) -> Self {
+        let mut full_files = 0usize;
+        let mut partial_files = 0usize;
+        let mut selected_primary_state: std::collections::BTreeMap<String, bool> =
+            std::collections::BTreeMap::new();
+        for f in &package.selected_files {
+            let has_partial = f.hunks.iter().any(|h| h.is_partial)
+                || (f.total_hunks_in_file > 0 && f.hunks.len() < f.total_hunks_in_file);
+            if has_partial {
+                partial_files += 1;
+            } else {
+                full_files += 1;
+            }
+            let p_str = f.file_path.display_lossy();
+            if crate::context::renderer::path_evidence_selection_tier(&p_str) == 0 {
+                selected_primary_state.insert(p_str, has_partial);
+            }
+        }
+        let mut primary_files_total = 0usize;
+        let mut primary_files_full = 0usize;
+        let mut primary_files_partial = 0usize;
+        let mut primary_files_omitted = 0usize;
+        let mut omitted_primary_files = Vec::new();
+        for e in &package.manifest_summary.entries {
+            let p_str = e.path.display_lossy();
+            if crate::context::renderer::path_evidence_selection_tier(&p_str) != 0 {
+                continue;
+            }
+            primary_files_total += 1;
+            match selected_primary_state.get(&p_str).copied() {
+                Some(false) => primary_files_full += 1,
+                Some(true) => primary_files_partial += 1,
+                None => {
+                    primary_files_omitted += 1;
+                    if omitted_primary_files.len() < 8 {
+                        omitted_primary_files.push(p_str);
+                    }
+                }
+            }
+        }
+        let mut reasons_set = std::collections::BTreeSet::new();
+        for d in &package.evidence_decisions {
+            if d.outcome == crate::context::DecisionOutcome::Omitted
+                && matches!(
+                    d.unit_kind,
+                    crate::context::EvidenceUnitKind::DiffHunk
+                        | crate::context::EvidenceUnitKind::FileDirectMetadata
+                )
+                && let Some(r) = d.exclusion_reason
+            {
+                reasons_set.insert(format!("{r:?}"));
+            }
+        }
+        let source_files_present = package
+            .manifest_summary
+            .entries
+            .iter()
+            .any(|e| crate::context::file_content_rank(&e.path) == 0);
+        Self {
+            total_files: package.stats.total_manifest_files,
+            full_files,
+            partial_files,
+            omitted_files: package.stats.omitted_file_count,
+            included_hunks: package.stats.complete_hunks + package.stats.partial_hunks,
+            omitted_hunks: package.stats.omitted_hunks,
+            strategy: strategy.into(),
+            source_files_present,
+            omission_reasons: reasons_set.into_iter().collect(),
+            unit_count: None,
+            request_count: None,
+            primary_files_total,
+            primary_files_full,
+            primary_files_partial,
+            primary_files_omitted,
+            omitted_primary_files,
+            planned_partitions: 0,
+            analyzed_partitions: 0,
+            failed_partitions: 0,
+            aggregated_file_summaries: 0,
+            batch_count: 0,
+            completed_batches: 0,
+            failed_batches: 0,
+        }
+    }
+}
+
+/// One compatible alternative profile returned when the current profile cannot
+/// satisfy the planned number of hierarchical analysis units.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileAlternative {
+    pub profile: crate::policy::ResourceProfile,
+    pub max_analysis_units: usize,
+    pub estimated_request_count: usize,
+    pub estimated_operation_input_tokens: u64,
+}
+
+/// Per-profile compatibility evaluation row for preflight/rejection diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileCompatibilityEntry {
+    pub profile: crate::policy::ResourceProfile,
+    pub effective_input_budget: u64,
+    pub estimated_input_tokens: u64,
+    pub effective_output_budget: u64,
+    pub estimated_output_tokens: u64,
+    pub required_units: usize,
+    pub max_analysis_units: usize,
+    pub fits: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limiting_reason: Option<String>,
+    pub verdict: String,
+}
+
+/// Actionable profile-limit recovery payload attached to diagnostics when the
+/// current profile cannot complete the planned hierarchical workload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileRecoveryInfo {
+    pub current_profile: crate::policy::ResourceProfile,
+    pub required_units: usize,
+    pub current_max_units: usize,
+    pub alternatives: Vec<ProfileAlternative>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limiting_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_input_budget: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_output_budget: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profile_matrix: Vec<ProfileCompatibilityEntry>,
+}
+
 /// Non-sensitive operational diagnostics for a generation run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GenerationDiagnostics {
@@ -429,6 +626,10 @@ pub struct GenerationDiagnostics {
     pub candidates_failed: usize,
     pub duplicate_candidates: usize,
     pub notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_coverage: Option<Box<ContextCoverageSummary>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_recovery: Option<Box<ProfileRecoveryInfo>>,
 }
 
 /// Final reviewable output produced by M5.5 (never triggers `git commit`).

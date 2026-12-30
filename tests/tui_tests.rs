@@ -112,6 +112,8 @@ fn sample_result(
             candidates_failed: 0,
             duplicate_candidates: 0,
             notes: Vec::new(),
+            context_coverage: None,
+            profile_recovery: None,
         },
         human_review_required: true,
         checkpoint_retained: state == OperationState::Paused,

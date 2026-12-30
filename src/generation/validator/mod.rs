@@ -1,8 +1,21 @@
-//! Deterministic commit-message validation separated from generation.
+//! Canonical commit-message validation facade shared by single-pass and hierarchical generation.
 //!
-//! Never mutates or silently rewrites a candidate. Distinguishes hard validation
-//! errors from advisory warnings and explicitly notes that deterministic checks
-//! cannot prove semantic truth (human review remains required).
+//! Owns [`validate_candidate`] and [`validate_candidate_with_style`]; delegates pure
+//! header, scope, specificity, generic-bullet, relationship-noise, and provenance-aware
+//! internal metadata leak checks to [`quality_checks`].
+
+mod quality_checks;
+
+pub use quality_checks::{
+    INTERNAL_METADATA_TOKENS, find_internal_metadata_leak, has_subject_repeats_type,
+    is_generic_bullet_text, is_relationship_noise_line, overview_concatenates_bullets,
+};
+
+use quality_checks::{
+    has_duplicate_type_prefix, has_malformed_control_char, is_prompt_leak_scope, is_scope_grounded,
+    normalize_sentence_for_cmp, parse_conventional_header, subject_lists_multiple_symbols,
+    validate_conventional_scope,
+};
 
 use crate::context::ContextPackage;
 use crate::generation::model::{
@@ -127,6 +140,37 @@ pub fn validate_candidate_with_style(
             field: "evidence_ids",
             message: "cited evidence references point only to compact manifest summaries (no direct diff or hierarchical summary evidence); human verification required".to_string(),
         });
+    } else if !evidence_refs.is_empty() {
+        let has_source_in_manifest = context_package
+            .manifest_summary
+            .entries
+            .iter()
+            .any(|e| crate::context::file_content_rank(&e.path) == 0);
+        if has_source_in_manifest {
+            let cited_file_or_hunk: Vec<&str> = evidence_refs
+                .iter()
+                .filter(|r| r.verified)
+                .filter_map(|r| {
+                    if let Some(p) = r.id.strip_prefix("file:") {
+                        Some(p)
+                    } else {
+                        r.id.strip_prefix("hunk:")
+                            .map(|rest| rest.rsplit_once('#').map(|(p, _)| p).unwrap_or(rest))
+                    }
+                })
+                .collect();
+            let all_non_source = !cited_file_or_hunk.is_empty()
+                && cited_file_or_hunk
+                    .iter()
+                    .all(|p| crate::context::path_str_content_rank(p) > 0);
+            if all_non_source {
+                warnings.push(ValidationWarning {
+                    code: "cited_docs_only_with_source_changes",
+                    field: "evidence_ids",
+                    message: "cited evidence references cover only documentation/lockfiles while source changes are staged (note: source evidence may still have been included in the prompt)".to_string(),
+                });
+            }
+        }
     }
 
     // 2. Structural checks.
@@ -430,6 +474,17 @@ pub fn validate_candidate_with_style(
         });
     }
 
+    // Canonical subject-redundancy check shared across single-pass, hierarchical, and corrections.
+    if rules.convention == CommitConvention::ConventionalCommits
+        && let Some(msg) = has_subject_repeats_type(&message.subject)
+    {
+        warnings.push(ValidationWarning {
+            code: "subject_repeats_type",
+            field: "subject",
+            message: msg,
+        });
+    }
+
     if let Some(body) = &message.body {
         let subj_norm = message.subject.trim().to_ascii_lowercase();
         let body_norm = body.as_text().to_ascii_lowercase();
@@ -462,28 +517,41 @@ pub fn validate_candidate_with_style(
                 });
             }
             Some(body) => {
-                let all_lines: Vec<&str> = body
-                    .paragraphs
-                    .iter()
-                    .flat_map(|p| p.lines())
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .collect();
                 let is_bullet = |line: &str| line.starts_with("- ") || line.starts_with("* ");
-                let bullet_lines: Vec<&str> =
-                    all_lines.iter().copied().filter(|l| is_bullet(l)).collect();
+                let mut bullet_lines: Vec<String> = Vec::new();
+                for para in &body.paragraphs {
+                    // Reset per paragraph (and on blank lines) so trailing prose paragraphs
+                    // after a bullet list are never appended onto the preceding bullet.
+                    let mut in_bullet = false;
+                    for raw in para.lines() {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            in_bullet = false;
+                            continue;
+                        }
+                        if is_bullet(trimmed) {
+                            bullet_lines.push(trimmed.to_string());
+                            in_bullet = true;
+                        } else if in_bullet && let Some(last) = bullet_lines.last_mut() {
+                            // Join wrapped continuation lines so verbatim repetition is detected.
+                            last.push(' ');
+                            last.push_str(trimmed);
+                        }
+                    }
+                }
                 let has_overview = body.paragraphs.first().is_some_and(|p| {
                     p.lines()
                         .map(str::trim)
                         .any(|l| !l.is_empty() && !is_bullet(l))
                 });
 
-                if !has_overview {
+                let overview_norm = if !has_overview {
                     warnings.push(ValidationWarning {
                         code: "missing_overview_paragraph",
                         field: "body",
                         message: "Detailed style expects a short overview paragraph before implementation bullets".to_string(),
                     });
+                    String::new()
                 } else if let Some(first_para) = body.paragraphs.first() {
                     let first_non_bullet = first_para
                         .lines()
@@ -502,6 +570,23 @@ pub fn validate_candidate_with_style(
                                 .to_string(),
                         });
                     }
+                    normalize_sentence_for_cmp(&first_non_bullet)
+                } else {
+                    String::new()
+                };
+
+                if !overview_norm.is_empty()
+                    && message.footers.iter().any(|f| {
+                        (f.token.eq_ignore_ascii_case("BREAKING CHANGE")
+                            || f.token.eq_ignore_ascii_case("BREAKING-CHANGE"))
+                            && normalize_sentence_for_cmp(&f.value) == overview_norm
+                    })
+                {
+                    warnings.push(ValidationWarning {
+                        code: "breaking_footer_repeats_overview",
+                        field: "footers",
+                        message: "BREAKING CHANGE footer duplicates the overview text; remove it unless staged evidence genuinely breaks compatibility".to_string(),
+                    });
                 }
 
                 if bullet_lines.is_empty() {
@@ -511,31 +596,19 @@ pub fn validate_candidate_with_style(
                         message: "Detailed style expects a bulleted list ('- ...') describing significant implementation changes".to_string(),
                     });
                 } else {
-                    if let Some(first_para) = body.paragraphs.first() {
-                        let ov_norm = normalize_sentence_for_cmp(
-                            &first_para
-                                .lines()
-                                .map(str::trim)
-                                .take_while(|l| !is_bullet(l))
-                                .collect::<Vec<&str>>()
-                                .join(" "),
-                        );
-                        if !ov_norm.is_empty()
-                            && bullet_lines.iter().any(|b| {
-                                let b_norm = normalize_sentence_for_cmp(
-                                    b.trim_start_matches(['-', '*', ' ']),
-                                );
-                                b_norm == ov_norm
-                            })
-                        {
-                            warnings.push(ValidationWarning {
-                                code: "bullet_repeats_overview",
-                                field: "body",
-                                message:
-                                    "one or more bullets repeat the overview sentence verbatim"
-                                        .to_string(),
-                            });
-                        }
+                    if !overview_norm.is_empty()
+                        && bullet_lines.iter().any(|b| {
+                            let b_norm =
+                                normalize_sentence_for_cmp(b.trim_start_matches(['-', '*', ' ']));
+                            b_norm == overview_norm
+                        })
+                    {
+                        warnings.push(ValidationWarning {
+                            code: "bullet_repeats_overview",
+                            field: "body",
+                            message: "one or more bullets repeat the overview sentence verbatim"
+                                .to_string(),
+                        });
                     }
                     let all_filename_only = bullet_lines.iter().all(|b| {
                         let content = b[2..].trim().trim_matches('`');
@@ -548,9 +621,55 @@ pub fn validate_candidate_with_style(
                             message: "bullet list contains only filenames without explaining implementation changes".to_string(),
                         });
                     }
+                    let bullet_texts: Vec<String> = bullet_lines
+                        .iter()
+                        .map(|b| b.trim_start_matches(['-', '*']).trim_start().to_string())
+                        .collect();
+                    if !overview_norm.is_empty()
+                        && overview_concatenates_bullets(&overview_norm, &bullet_texts)
+                    {
+                        warnings.push(ValidationWarning {
+                            code: "overview_concatenates_bullets",
+                            field: "body",
+                            message: "overview concatenates implementation bullets instead of summarizing overall purpose".to_string(),
+                        });
+                    }
+                    for bt in &bullet_texts {
+                        if is_relationship_noise_line(bt) {
+                            warnings.push(ValidationWarning {
+                                code: "relationship_noise_in_body",
+                                field: "body",
+                                message: format!("bullet leaks heuristic relationship metadata instead of describing a change: '{bt}'"),
+                            });
+                            break;
+                        }
+                    }
+                    for bt in &bullet_texts {
+                        if is_generic_bullet_text(bt) {
+                            warnings.push(ValidationWarning {
+                                code: "generic_bullet",
+                                field: "body",
+                                message: format!("generic bullet detected: '{bt}'"),
+                            });
+                            break;
+                        }
+                    }
                 }
             }
         }
+    }
+
+    // Provenance-aware internal metadata leak check: reject copied prompt/category labels
+    // (e.g. `SYNTACTIC_AST`, `DIRECT_DIFF`, `sym:...`, `part:...`) unless grounded in staged evidence.
+    let combined_for_leak = message.format_plain();
+    if let Some(leaked) = find_internal_metadata_leak(&combined_for_leak, context_package) {
+        warnings.push(ValidationWarning {
+            code: "internal_metadata_leak",
+            field: "message",
+            message: format!(
+                "generated message leaks internal analysis metadata token '{leaked}' not grounded in staged evidence"
+            ),
+        });
     }
 
     // Advise human verification whenever a breaking change is asserted.
@@ -722,235 +841,4 @@ pub fn validate_candidate_with_style(
     };
 
     (evidence_refs, validation)
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct ConventionalHeader {
-    commit_type: String,
-    scope: Option<String>,
-    breaking_bang: bool,
-    description: String,
-}
-
-fn parse_conventional_header(subject: &str) -> Option<ConventionalHeader> {
-    let (prefix, rest) = subject.split_once(':')?;
-    let description = rest.trim_start().to_string();
-    let (prefix_no_bang, breaking_bang) = match prefix.strip_suffix('!') {
-        Some(p) => (p, true),
-        None => (prefix, false),
-    };
-
-    let (commit_type, scope) = if let Some(open) = prefix_no_bang.find('(') {
-        let close = prefix_no_bang.strip_suffix(')')?;
-        let t = &close[..open];
-        let s = &close[open + 1..];
-        if s.is_empty() || s.contains('(') || s.contains(')') {
-            return None;
-        }
-        (t, Some(s.to_string()))
-    } else {
-        (prefix_no_bang, None)
-    };
-
-    if commit_type.is_empty()
-        || !commit_type
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return None;
-    }
-
-    Some(ConventionalHeader {
-        commit_type: commit_type.to_string(),
-        scope,
-        breaking_bang,
-        description,
-    })
-}
-
-fn has_malformed_control_char(s: &str, allow_newline: bool) -> bool {
-    s.chars().any(|c| {
-        if allow_newline && (c == '\n' || c == '\r' || c == '\t') {
-            return false;
-        }
-        c.is_control()
-    })
-}
-
-fn has_duplicate_type_prefix(description: &str, commit_type: &str) -> bool {
-    let trimmed = description.trim_start();
-    let lower_desc = trimmed.to_ascii_lowercase();
-    let lower_type = commit_type.to_ascii_lowercase();
-    if let Some(rest) = lower_desc.strip_prefix(&lower_type) {
-        return rest.starts_with(':') || rest.starts_with('(') || rest.starts_with('!');
-    }
-    false
-}
-
-fn validate_conventional_scope(scope: &str) -> Option<&'static str> {
-    if scope.chars().count() > crate::generation::prompt::MAX_CONVENTIONAL_SCOPE_CHARS {
-        return Some("scope exceeds 24 characters (looks like prose, not a short identifier)");
-    }
-    if scope.chars().any(char::is_whitespace) {
-        return Some("scope must not contain whitespace or sentences");
-    }
-    if scope.contains('/') || scope.contains('\\') {
-        return Some("scope must not be a full file path containing slashes");
-    }
-    if scope.contains('.') {
-        return Some("scope must not contain dots, file extensions, or sentence punctuation");
-    }
-    let mut bytes = scope.bytes();
-    let Some(first) = bytes.next() else {
-        return Some("scope must not be empty");
-    };
-    if !first.is_ascii_alphanumeric()
-        || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        return Some(
-            "scope must start with an ASCII letter or digit and contain only ASCII letters, digits, '-', or '_'",
-        );
-    }
-    None
-}
-
-fn is_prompt_leak_scope(scope: &str, context_package: &ContextPackage) -> bool {
-    let lower = scope.to_ascii_lowercase();
-    // Never reject a scope that literally matches a staged directory or file stem.
-    if is_scope_in_manifest_paths(&lower, context_package) {
-        return false;
-    }
-    const PROMPT_LEAK_SUBSTRINGS: &[&str] = &[
-        "evidencescope",
-        "theevidence",
-        "untrustedevidence",
-        "stagedevidence",
-        "stagedchanges",
-        "thiscommit",
-        "thispullrequest",
-        "pullrequest",
-        "commitscope",
-        "modulechanges",
-        "codebaseanalysis",
-    ];
-    if PROMPT_LEAK_SUBSTRINGS.iter().any(|pat| lower.contains(pat)) {
-        return true;
-    }
-    // Count CamelCase word transitions (e.g. `TheEvidenceScope` -> 3 uppercase starts).
-    let mut transitions = 0usize;
-    let mut prev_lower = false;
-    for ch in scope.chars() {
-        if ch.is_ascii_uppercase() && prev_lower {
-            transitions += 1;
-        }
-        prev_lower = ch.is_ascii_lowercase();
-    }
-    transitions >= 2
-}
-
-fn is_scope_in_manifest_paths(scope_lower: &str, context_package: &ContextPackage) -> bool {
-    let norm = scope_lower.replace('-', "_");
-    for entry in &context_package.manifest_summary.entries {
-        let p = entry.path.display_lossy().to_ascii_lowercase();
-        for seg in p.split('/') {
-            let seg_norm = seg.replace('-', "_");
-            let stem = seg_norm
-                .rsplit_once('.')
-                .map(|(s, _)| s)
-                .unwrap_or(&seg_norm);
-            if seg_norm == norm || stem == norm {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn is_scope_grounded(
-    scope: &str,
-    context_package: &ContextPackage,
-    rules: &CommitConventionRules,
-) -> bool {
-    let lower = scope.to_ascii_lowercase();
-    if rules
-        .scope_aliases
-        .values()
-        .any(|v| v.eq_ignore_ascii_case(&lower))
-    {
-        return true;
-    }
-    if is_scope_in_manifest_paths(&lower, context_package) {
-        return true;
-    }
-    let entries = &context_package.manifest_summary.entries;
-    if entries.is_empty() {
-        return true;
-    }
-    let paths: Vec<String> = entries
-        .iter()
-        .map(|e| e.path.display_lossy().to_ascii_lowercase())
-        .collect();
-    match lower.as_str() {
-        "docs" | "doc" | "readme" => paths
-            .iter()
-            .any(|p| p.ends_with(".md") || p.ends_with(".txt") || p.contains("docs/")),
-        "test" | "tests" => paths
-            .iter()
-            .any(|p| p.contains("test") || p.contains("spec")),
-        "deps" | "cargo" => paths.iter().any(|p| {
-            p.ends_with("cargo.toml")
-                || p.ends_with("cargo.lock")
-                || p.ends_with("package.json")
-                || p.ends_with("package-lock.json")
-                || p.ends_with("pyproject.toml")
-        }),
-        "ci" => paths.iter().any(|p| p.contains(".github/")),
-        "config" | "cfg" => paths.iter().any(|p| {
-            p.contains("config")
-                || p.ends_with(".toml")
-                || p.ends_with(".yaml")
-                || p.ends_with(".yml")
-                || p.ends_with(".json")
-        }),
-        "build" => paths.iter().any(|p| {
-            p.ends_with("cargo.toml")
-                || p.ends_with("build.rs")
-                || p.ends_with("makefile")
-                || p.contains("install.")
-        }),
-        _ => false,
-    }
-}
-
-fn subject_lists_multiple_symbols(description: &str) -> bool {
-    // Identify tokens that look like code identifiers (snake_case, backticked, or CamelCase).
-    let mut symbols: Vec<String> = Vec::new();
-    for raw in description.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
-        let tok = raw.trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | '(' | ')' | ':' | '.'));
-        if tok.is_empty() {
-            continue;
-        }
-        let is_backticked = raw.starts_with('`') && raw.contains('`');
-        let is_snake = tok.contains('_') && tok.len() >= 4;
-        let is_camel = tok.len() >= 5
-            && tok.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-            && tok.chars().skip(1).any(|c| c.is_ascii_uppercase())
-            && tok.chars().any(|c| c.is_ascii_lowercase())
-            && tok.chars().all(|c| c.is_ascii_alphanumeric());
-        if (is_backticked || is_snake || is_camel)
-            && !symbols.iter().any(|s| s.eq_ignore_ascii_case(tok))
-        {
-            symbols.push(tok.to_string());
-        }
-    }
-    symbols.len() >= 2
-}
-
-fn normalize_sentence_for_cmp(s: &str) -> String {
-    s.trim()
-        .trim_end_matches('.')
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase()
 }

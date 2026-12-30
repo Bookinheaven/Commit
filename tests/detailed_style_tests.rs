@@ -132,7 +132,7 @@ fn test_detailed_prompt_instructions_and_concise_separation() {
     assert_eq!(detailed_schema["properties"]["bullets"]["type"], "array");
     assert_eq!(detailed_schema["properties"]["bullets"]["minItems"], 1);
     assert_eq!(detailed_schema["properties"]["bullets"]["maxItems"], 4);
-    assert_eq!(detailed_schema["properties"]["evidence_ids"]["maxItems"], 4);
+    assert_eq!(detailed_schema["properties"]["evidence_ids"]["maxItems"], 8);
     assert_eq!(detailed_schema["properties"]["type"]["type"], "string");
     assert!(detailed_schema["properties"]["type"]["enum"].is_array());
     // M3.8: ConventionalCommits schema omits `scope` because the application owns scope deterministically.

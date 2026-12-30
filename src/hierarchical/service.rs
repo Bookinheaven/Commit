@@ -1551,6 +1551,8 @@ where
                     "hierarchical synthesis from {} validated group summaries",
                     ordered_summaries.len()
                 )],
+                context_coverage: None,
+                profile_recovery: None,
             },
             human_review_required: true,
             checkpoint_retained: false,
