@@ -22,7 +22,10 @@ pub use model::{
     SelectedFileContext, SelectedHunk, SelectedImport, SelectedRelationship, SelectedSymbol,
     SnapshotIdentity,
 };
-pub use renderer::{RenderedContext, canonical_path_id, render_context_package};
+pub use renderer::{
+    RenderedContext, canonical_path_id, file_content_rank, path_str_content_rank,
+    render_context_package,
+};
 
 use crate::analysis::StructuralAnalysis;
 use crate::diff::ParsedStagedDiff;

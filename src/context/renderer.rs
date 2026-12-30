@@ -32,27 +32,25 @@ pub fn render_context_package(
 ) -> RenderedContext {
     let mut out = String::new();
 
-    // 1. Snapshot identity
-    let _ = writeln!(out, "=== SNAPSHOT ===");
-    let _ = writeln!(
-        out,
-        "fingerprint: {}",
-        package.snapshot_identity.fingerprint
-    );
-    match &package.snapshot_identity.head_state {
-        HeadState::Normal { oid, branch_ref } => {
-            let _ = writeln!(out, "head: {branch_ref} ({oid})");
-        }
-        HeadState::Detached { oid } => {
-            let _ = writeln!(out, "head: detached ({oid})");
-        }
-        HeadState::Unborn { branch_ref } => {
-            let _ = writeln!(out, "head: unborn ({branch_ref})");
-        }
-    }
+    // 1. Minimal snapshot header (omit raw SHA/BLAKE3 hashes that waste tokens and distract models).
+    let head_note = match &package.snapshot_identity.head_state {
+        HeadState::Normal { branch_ref, .. } => format!("branch: {branch_ref}"),
+        HeadState::Detached { .. } => "branch: detached".to_string(),
+        HeadState::Unborn { branch_ref } => format!("branch: unborn ({branch_ref})"),
+    };
+    let _ = writeln!(out, "=== STAGED SNAPSHOT ({head_note}) ===");
 
     // 2. Complete staged manifest summary (independent of selection)
     let m = &package.manifest_summary;
+    let deleted_regular_count = m
+        .entries
+        .iter()
+        .filter(|e| {
+            e.status == crate::git::FileStatus::Deleted
+                && e.object_type == StagedObjectType::RegularFile
+        })
+        .count();
+    let skip_deleted_bodies = deleted_regular_count >= 6;
     let _ = writeln!(out);
     let _ = writeln!(
         out,
@@ -64,14 +62,54 @@ pub fn render_context_package(
     // 2b. Compact multi-module overview when changes span multiple directories.
     write_module_change_overview(&mut out, &m.entries);
 
-    // 3. Selected direct diff evidence + file metadata
+    // 3. Selected direct diff evidence + file metadata (ordered deterministically by content
+    //    tier so source/config/test files precede docs and lockfiles).
+    // When many regular files are deleted (>= 6), their deletion counts and paths are already
+    // summarized in STAGED MANIFEST / DELETE-ONLY dir summaries; omitting raw `-` bodies avoids
+    // 3-4x token bloat on cleanup commits (mirroring Python v0.1.0 exclude_deleted=True).
+    let mut ordered_selected_files: Vec<&SelectedFileContext> =
+        package.selected_files.iter().collect();
+    ordered_selected_files.sort_by(|a, b| {
+        (file_content_rank(&a.file_path), &a.file_path)
+            .cmp(&(file_content_rank(&b.file_path), &b.file_path))
+    });
+
+    let is_skipped_deleted = |file: &SelectedFileContext| {
+        skip_deleted_bodies
+            && file.status == crate::git::FileStatus::Deleted
+            && file.object_type == StagedObjectType::RegularFile
+    };
+    let rendered_file_count = ordered_selected_files
+        .iter()
+        .filter(|f| !is_skipped_deleted(f))
+        .count();
+    let skipped_selected_files = ordered_selected_files
+        .len()
+        .saturating_sub(rendered_file_count);
     let _ = writeln!(out);
-    let _ = writeln!(
-        out,
-        "=== DIRECT DIFF EVIDENCE (category: DirectDiff, files: {}/{}) ===",
-        package.stats.selected_file_count, package.stats.total_manifest_files
-    );
-    for file in &package.selected_files {
+    if skipped_selected_files > 0 {
+        let _ = writeln!(
+            out,
+            "=== DIRECT DIFF EVIDENCE (category: DirectDiff, rendered: {rendered_file_count}, selected: {}/{}, {skipped_selected_files} deleted omitted; summarized above) ===",
+            package.stats.selected_file_count, package.stats.total_manifest_files
+        );
+    } else if skip_deleted_bodies {
+        let _ = writeln!(
+            out,
+            "=== DIRECT DIFF EVIDENCE (category: DirectDiff, rendered: {rendered_file_count}, selected: {}/{}, {deleted_regular_count} deleted summarized above) ===",
+            package.stats.selected_file_count, package.stats.total_manifest_files
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "=== DIRECT DIFF EVIDENCE (category: DirectDiff, files: {}/{}) ===",
+            package.stats.selected_file_count, package.stats.total_manifest_files
+        );
+    }
+    for file in &ordered_selected_files {
+        if is_skipped_deleted(file) {
+            continue;
+        }
         write_file_header(&mut out, file);
         for hunk in &file.hunks {
             write_hunk(&mut out, hunk);
@@ -79,38 +117,64 @@ pub fn render_context_package(
     }
 
     // 4. Syntactic AST symbols (strictly separated from DirectDiff & HeuristicGrouping)
-    let any_symbols = package.selected_files.iter().any(|f| !f.symbols.is_empty());
-    if any_symbols {
+    let rendered_symbol_count: usize = ordered_selected_files
+        .iter()
+        .filter(|f| !is_skipped_deleted(f))
+        .map(|f| f.symbols.len())
+        .sum();
+    if rendered_symbol_count > 0 {
         let _ = writeln!(out);
-        let _ = writeln!(
-            out,
-            "=== CHANGED SYMBOLS (category: SyntacticAst, selected: {}/{}) ===",
-            package.stats.selected_symbols, package.stats.total_changed_symbols
-        );
-        for file in &package.selected_files {
-            for sym in &file.symbols {
-                write_symbol(
-                    &mut out,
-                    sym,
-                    file.status == crate::git::FileStatus::Deleted,
-                );
+        if rendered_symbol_count < package.stats.selected_symbols {
+            let _ = writeln!(
+                out,
+                "=== CHANGED SYMBOLS (category: SyntacticAst, rendered: {rendered_symbol_count}, selected: {}/{}) ===",
+                package.stats.selected_symbols, package.stats.total_changed_symbols
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "=== CHANGED SYMBOLS (category: SyntacticAst, selected: {}/{}) ===",
+                package.stats.selected_symbols, package.stats.total_changed_symbols
+            );
+        }
+        for file in &ordered_selected_files {
+            if is_skipped_deleted(file) {
+                continue;
             }
+            write_file_symbols(
+                &mut out,
+                &file.symbols,
+                file.status == crate::git::FileStatus::Deleted,
+            );
         }
     }
 
     // 5. Syntactic imports
-    let any_imports = package.selected_files.iter().any(|f| !f.imports.is_empty());
-    if any_imports {
+    let rendered_import_count: usize = ordered_selected_files
+        .iter()
+        .filter(|f| !is_skipped_deleted(f))
+        .map(|f| f.imports.len())
+        .sum();
+    if rendered_import_count > 0 {
         let _ = writeln!(out);
-        let _ = writeln!(
-            out,
-            "=== IMPORTS (category: SyntacticAst, selected: {}/{}) ===",
-            package.stats.selected_imports, package.stats.total_imports
-        );
-        for file in &package.selected_files {
-            for imp in &file.imports {
-                write_import(&mut out, imp);
+        if rendered_import_count < package.stats.selected_imports {
+            let _ = writeln!(
+                out,
+                "=== IMPORTS (category: SyntacticAst, rendered: {rendered_import_count}, selected: {}/{}) ===",
+                package.stats.selected_imports, package.stats.total_imports
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "=== IMPORTS (category: SyntacticAst, selected: {}/{}) ===",
+                package.stats.selected_imports, package.stats.total_imports
+            );
+        }
+        for file in &ordered_selected_files {
+            if is_skipped_deleted(file) {
+                continue;
             }
+            write_file_imports(&mut out, &file.imports);
         }
     }
 
@@ -126,36 +190,28 @@ pub fn render_context_package(
         }
     }
 
-    // 7. Omissions & completeness summary
+    // 7. Omissions summary (only emit when something was actually partial or omitted).
     let s = &package.stats;
-    let _ = writeln!(out);
-    let _ = writeln!(out, "=== COVERAGE & OMISSIONS ===");
-    let _ = writeln!(
-        out,
-        "hunks: complete={} partial={} omitted={} (total={})",
-        s.complete_hunks, s.partial_hunks, s.omitted_hunks, s.total_hunks
-    );
-    let _ = writeln!(
-        out,
-        "symbols: selected={} omitted={} (total={})",
-        s.selected_symbols, s.omitted_symbols, s.total_changed_symbols
-    );
-    let _ = writeln!(
-        out,
-        "imports: selected={} omitted={} (total={})",
-        s.selected_imports, s.omitted_imports, s.total_imports
-    );
-    let _ = writeln!(
-        out,
-        "relationships: selected={} omitted={} (total={})",
-        s.selected_relationships, s.omitted_relationships, s.total_relationships
-    );
-    if s.duplicate_units_eliminated > 0 {
+    if s.partial_hunks > 0
+        || s.omitted_hunks > 0
+        || s.omitted_symbols > 0
+        || s.omitted_imports > 0
+        || s.omitted_relationships > 0
+    {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "=== COVERAGE & OMISSIONS ===");
         let _ = writeln!(
             out,
-            "duplicates_eliminated: {}",
-            s.duplicate_units_eliminated
+            "hunks: complete={} partial={} omitted={} (total={})",
+            s.complete_hunks, s.partial_hunks, s.omitted_hunks, s.total_hunks
         );
+        if s.omitted_symbols > 0 || s.omitted_imports > 0 || s.omitted_relationships > 0 {
+            let _ = writeln!(
+                out,
+                "omitted: symbols={} imports={} relationships={}",
+                s.omitted_symbols, s.omitted_imports, s.omitted_relationships
+            );
+        }
     }
 
     let byte_len = out.len();
@@ -165,6 +221,93 @@ pub fn render_context_package(
         byte_len,
         estimated_tokens,
         estimation_method: estimator.method_name(),
+    }
+}
+
+/// Deterministic content-priority tier for staged repository paths.
+///
+/// `0` = source, tests, config, and build files.
+/// `1` = documentation (`docs/`, `.md`, `.rst`, `.txt`, `.adoc`).
+/// `2` = lockfiles (`Cargo.lock`, `package-lock.json`, etc.).
+pub fn file_content_rank(path: &RepoPath) -> u8 {
+    let raw = String::from_utf8_lossy(path.as_bytes());
+    path_str_content_rank(&raw)
+}
+
+/// Deterministic content-priority tier for a raw path string (matching [`file_content_rank`]).
+pub fn path_str_content_rank(path: &str) -> u8 {
+    let lower = path.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    if matches!(
+        file_name,
+        "cargo.lock"
+            | "package-lock.json"
+            | "npm-shrinkwrap.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lockb"
+            | "bun.lock"
+            | "poetry.lock"
+            | "uv.lock"
+            | "pipfile.lock"
+            | "gemfile.lock"
+            | "composer.lock"
+            | "go.sum"
+            | "flake.lock"
+    ) {
+        return 2;
+    }
+    // Build/dependency manifests using `.txt` extension belong to tier 0, not documentation.
+    if file_name == "requirements.txt"
+        || (file_name.starts_with("requirements-") && file_name.ends_with(".txt"))
+        || file_name == "constraints.txt"
+        || file_name == "cmakelists.txt"
+    {
+        return 0;
+    }
+    if lower.starts_with("docs/")
+        || file_name.ends_with(".md")
+        || file_name.ends_with(".rst")
+        || file_name.ends_with(".txt")
+        || file_name.ends_with(".adoc")
+    {
+        return 1;
+    }
+    0
+}
+
+/// True when `path` represents a test/spec file (supporting evidence when production code also changed).
+pub fn is_test_file_path(path: &str) -> bool {
+    let lower = path.replace('\\', "/").to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    let stem = file_name
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(file_name);
+    lower.starts_with("tests/")
+        || lower.starts_with("test/")
+        || lower.starts_with("spec/")
+        || lower.contains("/tests/")
+        || lower.contains("/test/")
+        || lower.contains("/spec/")
+        || stem.starts_with("test_")
+        || stem.ends_with("_test")
+        || stem.ends_with("_tests")
+        || stem.ends_with(".test")
+        || stem.ends_with(".spec")
+}
+
+/// Four-tier evidence-selection rank separating production source/config (0) from
+/// supporting tests (1), docs (2), and lockfiles (3).
+///
+/// NOTE: On tests-only or docs-only commits there are no tier-0 files, so tests/docs
+/// naturally receive full priority.
+pub fn path_evidence_selection_tier(path: &str) -> u8 {
+    match path_str_content_rank(path) {
+        2 => 3, // lockfiles
+        1 => 2, // docs
+        _ if is_test_file_path(path) => 1,
+        _ => 0,
     }
 }
 
@@ -548,11 +691,13 @@ fn write_manifest_entry(out: &mut String, entry: &ManifestSummaryEntry) {
 }
 
 fn write_file_header(out: &mut String, file: &SelectedFileContext) {
-    let rename_note = file
-        .old_path
-        .as_ref()
-        .map(|old| format!(" <- {}", format_repo_path(old)))
-        .unwrap_or_default();
+    let rename_note = match &file.old_path {
+        Some(old) if file.status == crate::git::FileStatus::Renamed => {
+            format!(" (RENAMED from {})", format_repo_path(old))
+        }
+        Some(old) => format!(" <- {}", format_repo_path(old)),
+        None => String::new(),
+    };
     let _ = writeln!(
         out,
         "file: {} {}{} [{} | {} | hunks {}/{}]",
@@ -630,6 +775,79 @@ fn format_omitted_slice(slice: &OmittedLineSlice) -> String {
     parts.join(", ")
 }
 
+/// Render symbols pairing Old/New entries for the same declaration so unchanged
+/// signatures emit a single `(modified, ...)` line instead of duplicate `(old)`/`(new)`
+/// lines that small models frequently misread as `"Renamed X to X"`.
+fn write_file_symbols(out: &mut String, symbols: &[SelectedSymbol], file_deleted: bool) {
+    use std::collections::BTreeMap;
+
+    type SymKey<'a> = (&'a [u8], &'static str, Option<&'a str>, &'a str);
+    let mut old_by_key: BTreeMap<SymKey<'_>, &SelectedSymbol> = BTreeMap::new();
+    let mut new_by_key: BTreeMap<SymKey<'_>, &SelectedSymbol> = BTreeMap::new();
+    let mut order: Vec<SymKey<'_>> = Vec::new();
+    let mut seen: std::collections::BTreeSet<SymKey<'_>> = std::collections::BTreeSet::new();
+
+    for sym in symbols {
+        let key: SymKey<'_> = (
+            sym.file_path.as_bytes(),
+            format_symbol_kind(sym.kind),
+            sym.parent.as_deref(),
+            sym.name.as_str(),
+        );
+        if seen.insert(key) {
+            order.push(key);
+        }
+        match sym.side {
+            SourceSide::Old => {
+                old_by_key.entry(key).or_insert(sym);
+            }
+            SourceSide::New => {
+                new_by_key.entry(key).or_insert(sym);
+            }
+        }
+    }
+
+    for key in order {
+        match (old_by_key.get(&key), new_by_key.get(&key)) {
+            (Some(old_s), Some(new_s)) => {
+                let parent = new_s
+                    .parent
+                    .as_deref()
+                    .map(|p| format!("{p}::"))
+                    .unwrap_or_default();
+                let old_sig = escape_control_chars(&old_s.signature);
+                let new_sig = escape_control_chars(&new_s.signature);
+                if old_sig == new_sig {
+                    let _ = writeln!(
+                        out,
+                        "  {} (modified, {} {}{}): {new_sig}",
+                        format_repo_path(&new_s.file_path),
+                        format_symbol_kind(new_s.kind),
+                        parent,
+                        new_s.name,
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  {} (sig changed, {} {}{}): {old_sig} -> {new_sig}",
+                        format_repo_path(&new_s.file_path),
+                        format_symbol_kind(new_s.kind),
+                        parent,
+                        new_s.name,
+                    );
+                }
+            }
+            (Some(old_s), None) => {
+                write_symbol(out, old_s, file_deleted);
+            }
+            (None, Some(new_s)) => {
+                write_symbol(out, new_s, false);
+            }
+            (None, None) => {}
+        }
+    }
+}
+
 fn write_symbol(out: &mut String, sym: &SelectedSymbol, file_deleted: bool) {
     let parent = sym
         .parent
@@ -643,30 +861,62 @@ fn write_symbol(out: &mut String, sym: &SelectedSymbol, file_deleted: bool) {
     };
     let _ = writeln!(
         out,
-        "  [{}] {} ({side_label}, {} {}{}, lines {}-{}, blob {}, hunks {:?}): {}",
-        format_category(sym.evidence_category),
+        "  {} ({side_label}, {} {}{}): {}",
         format_repo_path(&sym.file_path),
         format_symbol_kind(sym.kind),
         parent,
         sym.name,
-        sym.range.start_line,
-        sym.range.end_line,
-        short_oid(&sym.blob_oid.to_string()),
-        sym.matched_hunk_indices,
         escape_control_chars(&sym.signature),
     );
+}
+
+fn write_file_imports(out: &mut String, imports: &[SelectedImport]) {
+    use std::collections::BTreeMap;
+
+    type ImpKey<'a> = (&'a [u8], &'a str);
+    let mut old_by_key: BTreeMap<ImpKey<'_>, &SelectedImport> = BTreeMap::new();
+    let mut new_by_key: BTreeMap<ImpKey<'_>, &SelectedImport> = BTreeMap::new();
+    let mut order: Vec<ImpKey<'_>> = Vec::new();
+    let mut seen: std::collections::BTreeSet<ImpKey<'_>> = std::collections::BTreeSet::new();
+
+    for imp in imports {
+        let key: ImpKey<'_> = (imp.file_path.as_bytes(), imp.raw_statement.as_str());
+        if seen.insert(key) {
+            order.push(key);
+        }
+        match imp.side {
+            SourceSide::Old => {
+                old_by_key.entry(key).or_insert(imp);
+            }
+            SourceSide::New => {
+                new_by_key.entry(key).or_insert(imp);
+            }
+        }
+    }
+
+    for key in order {
+        match (old_by_key.get(&key), new_by_key.get(&key)) {
+            (Some(_), Some(new_i)) => {
+                let _ = writeln!(
+                    out,
+                    "  {} (unchanged): {}",
+                    format_repo_path(&new_i.file_path),
+                    escape_control_chars(&new_i.raw_statement),
+                );
+            }
+            (Some(old_i), None) => write_import(out, old_i),
+            (None, Some(new_i)) => write_import(out, new_i),
+            (None, None) => {}
+        }
+    }
 }
 
 fn write_import(out: &mut String, imp: &SelectedImport) {
     let _ = writeln!(
         out,
-        "  [{}] {} ({}, lines {}-{}, blob {}): {}",
-        format_category(imp.evidence_category),
+        "  {} ({}): {}",
         format_repo_path(&imp.file_path),
         format_side(imp.side),
-        imp.range.start_line,
-        imp.range.end_line,
-        short_oid(&imp.blob_oid.to_string()),
         escape_control_chars(&imp.raw_statement),
     );
 }
@@ -696,8 +946,4 @@ fn write_relationship(out: &mut String, rel: &SelectedRelationship) {
         format_category(rel.evidence_category),
         rel.evidence.join("; "),
     );
-}
-
-fn short_oid(oid: &str) -> &str {
-    oid.get(..12).unwrap_or(oid)
 }

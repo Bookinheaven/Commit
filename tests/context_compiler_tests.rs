@@ -872,7 +872,7 @@ fn test_17_approximate_token_estimator_and_declared_method() {
     let pkg_default = compile_context(&snap, &diff, &analysis, &budget, &default_est).unwrap();
     assert_eq!(
         pkg_default.cost.estimation_method,
-        "approx_chars_ceil_div_4"
+        "approx_chars_ceil_div_3"
     );
     assert_eq!(pkg_default.cost.actual_provider_input_tokens, None);
 
@@ -976,5 +976,74 @@ fn test_20_source_files_ranked_ahead_of_lockfiles_and_docs() {
     assert_eq!(pkg.selected_files[0].file_path.as_bytes(), b"src/main.rs");
     // All three files remain listed in the staged manifest.
     assert_eq!(pkg.manifest_summary.total_files, 3);
+    cleanup_dir(&dir);
+}
+
+#[test]
+fn partial_hunk_preserves_declaration_header_and_omits_comment_only_slice() {
+    let dir = make_temp_repo("partial_decl_and_comment");
+    let src = concat!(
+        "pub fn compute_guard(\n",
+        "    limit: u64,\n",
+        "    current: u64,\n",
+        ") -> Result<u64, String> {\n",
+        "    // verbose explanatory comment line 1\n",
+        "    // verbose explanatory comment line 2\n",
+        "    if current > limit {\n",
+        "        return Err(format!(\"{current} > {limit}\"));\n",
+        "    }\n",
+        "    Ok(limit - current)\n",
+        "}\n"
+    );
+    let comment_only = concat!(
+        "// comment one changed\n",
+        "// comment two changed\n",
+        "// comment three changed\n",
+    );
+    fs::write(dir.join("guard.rs"), src).unwrap();
+    fs::write(dir.join("comments.rs"), comment_only).unwrap();
+    run_git(&dir, &["add", "."]);
+
+    let (snap, diff, analysis) = capture_all(&dir);
+    let budget = PreliminaryBudget::new(360, 1_400);
+    let pkg = compile_context_with_default_estimator(&snap, &diff, &analysis, &budget).unwrap();
+    let est = ApproxCharsPerTokenEstimator::default();
+    let rendered = render_context_package(&pkg, &est);
+
+    // Budget is strictly enforced using the unified 3 chars/token contract.
+    assert_eq!(pkg.cost.estimation_method, "approx_chars_ceil_div_3");
+    assert!(rendered.estimated_tokens <= budget.available_input_tokens());
+    assert!(rendered.byte_len <= budget.max_serialized_bytes);
+
+    // guard.rs keeps its function declaration or substantive guard check (never comment-only).
+    let guard_file = pkg
+        .selected_files
+        .iter()
+        .find(|f| f.file_path.as_bytes() == b"guard.rs")
+        .expect("guard.rs must be selected");
+    assert!(!guard_file.hunks.is_empty());
+    let guard_text: String = guard_file.hunks[0]
+        .lines
+        .iter()
+        .map(|l| String::from_utf8_lossy(&l.bytes).into_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        guard_text.contains("compute_guard") || guard_text.contains("current > limit"),
+        "expected meaningful declaration/code in partial hunk, got:\n{guard_text}"
+    );
+
+    // Comment-only hunk must not be emitted as a misleading partial slice when omitted/trimmed.
+    if let Some(cf) = pkg
+        .selected_files
+        .iter()
+        .find(|f| f.file_path.as_bytes() == b"comments.rs")
+    {
+        assert!(
+            cf.hunks.iter().all(|h| !h.is_partial),
+            "comments.rs must not emit a misleading comment-only partial hunk"
+        );
+    }
+
     cleanup_dir(&dir);
 }

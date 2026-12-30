@@ -4,11 +4,14 @@
 //! (never exact provider tokenizer measurements). Actual provider-reported usage
 //! is kept in separate `Option<u64>` fields populated only after inference.
 
-/// Default heuristic ratio used by [`ApproxCharsPerTokenEstimator`].
+/// Default conservative heuristic ratio used by [`ApproxCharsPerTokenEstimator`].
 ///
-/// NOTE: This ratio is an approximation only and is NOT universally conservative
-/// across all models, languages, punctuation-heavy diffs, or Unicode text.
-pub const DEFAULT_CHARS_PER_TOKEN: u64 = 4;
+/// Using `3` characters/token aligns context compilation, prompt-envelope
+/// estimation, dry-run planning, and `num_ctx` sizing on one consistent contract
+/// so code/diff-heavy prompts do not silently exceed their token budgets.
+///
+/// NOTE: This ratio is an approximation only (never an exact tokenizer count).
+pub const DEFAULT_CHARS_PER_TOKEN: u64 = 3;
 
 /// Replaceable approximate token estimator interface.
 ///
