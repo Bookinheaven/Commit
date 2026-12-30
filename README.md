@@ -251,7 +251,15 @@ commit tui --path /path/to/repository
 | `--profile <PROFILE>` | `balanced` | `simple`, `balanced`, `quality` (controls budgets/effort, not writing style) |
 | `--style <STYLE>` | `detailed` | `detailed` (subject + overview + bullets) or `concise` |
 | `--convention <CONV>` | `conventional` | `conventional` (Conventional Commits) or `custom` |
-| `--strategy <STRATEGY>` | `single` | `single` or `hierarchical` (sequential analysis for large changes) |
+| `--strategy <STRATEGY>` | `auto` | `auto` (matches dry-run planner), `single`, or `hierarchical` |
+| `--workload <WORKLOAD>` | `standard` | `standard`, `extended`, or `custom` cumulative budget policy (independent of profile) |
+| `--approve-extended-workload` | off | Explicitly approve the finite `extended`/`custom` envelope for this run |
+| `--max-workload-input-tokens <N>` | mode default | Finite cumulative input-token cap (`extended`/`custom`) |
+| `--max-workload-output-tokens <N>` | mode default | Finite cumulative output-token cap (`extended`/`custom`) |
+| `--max-workload-duration-secs <N>` | mode default | Finite cumulative deadline in seconds (`extended`/`custom`) |
+| `--max-workload-units <N>` | mode default | Finite max analysis units (`extended`/`custom`) |
+| `--max-workload-batches <N>` | mode default | Finite max sequential batches (`extended`/`custom`) |
+| `--resume <OP_ID>` | none | Strictly resume a compatible checkpointed hierarchical operation by ID |
 | `--count <1-5>` | `1` | Sequential candidate count (no invented ranking score) |
 | `--context <TEXT>` | none | Optional developer note (isolated from untrusted repo content) |
 | `--dry-run-plan` | off | Print planned analysis units, estimated input tokens, and limits without inference |
@@ -299,6 +307,107 @@ commit git merge feature-branch
 ---
 
 ## Configuration
+
+### Generation Profiles vs. Workload Policies
+
+Commit separates three independent layers so large commits can be analyzed safely without removing safeguards:
+
+- **Generation profile** (`--profile simple|balanced|quality`): controls *how deeply* Commit analyzes each request (effort, context richness, per-request input/output allowance).
+- **Workload policy** (`--workload standard|extended|custom`): controls *how much total work* one bounded, sequential, resumable operation may perform across batches.
+- **Per-request & hardware safety** (`HardSafetyLimits`, model context window, thermal/RAM/VRAM limits): always enforced strictly regardless of workload mode.
+
+`standard` is the default. When a legitimate large staged change exceeds `standard` cumulative limits, Commit displays an approval preview instead of auto-expanding budgets. Explicitly approve an `extended` (or bounded `custom`) envelope with:
+
+```bash
+commit generate --profile balanced --workload extended --approve-extended-workload
+```
+
+#### Default vs. Maximum Cumulative Limits
+
+| Policy / Ceiling | Max Input Tokens | Max Output Tokens | Max Duration | Max Units | Max Batches | Max Requests | Concurrency |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `Standard` (`Simple`) | `24,576` | `2,304` | `180s` | `12` | `2` | `13` | `1` |
+| `Standard` (`Balanced`) | `65,536` | `5,120` | `300s` | `96` | `8` | `97` | `1` |
+| `Standard` (`Quality`) | `131,072` | `10,240` | `600s` | `320` | `16` | `321` | `1` |
+| `Extended` (default) | `524,288` | `32,768` | `3,600s` | `256` | `64` | `288` | `1` |
+| `Custom` | user-set (finite) | user-set (finite) | user-set (finite) | user-set (finite) | user-set (finite) | auto / user-set | `1` |
+| Absolute ceiling (`WorkloadSafetyCeilings`) | `2,097,152` | `131,072` | `7,200s` | `512` | `128` | `600` | `1` |
+
+*Per-request input/output limits, model context windows, and hardware/thermal protections remain governed by the generation profile and hard safety limits in every mode.*
+
+#### Approval, Progress, Cancellation & Recovery
+
+- **Approval binding:** `--approve-extended-workload` (CLI) or `e` (TUI) binds approval to the exact `(mode, profile, model_id, snapshot_fingerprint, limits)` envelope. Missing approval makes zero model calls.
+- **Sequential progress & budgets:** Batches execute strictly sequentially (`concurrency = 1`). Progress tracks completed/pending units, batches, sub-file partitions, changed-line coverage, requests, and cumulative input/output/elapsed budgets.
+- **Cancellation (`Ctrl+C` / `p`):** Pressing `Ctrl+C` (or `p` in TUI) stops cleanly and saves a resumable `Paused` checkpoint (`interruption_kind = UserCancelled`) preserving all completed summaries and exact cumulative counters.
+- **Resume (`--resume <OP_ID>`):** Reuses completed analysis units, Stage-A synthesis chunks, Stage-B header, and completed correction chunks without replay. Resume strictly rejects mismatched repository, snapshot, profile, model, `unit_plan_fingerprint`, or unapproved budget escalations without modifying the checkpoint.
+- **Custom resume flags:** When resuming a `custom` checkpoint, pass matching `--workload custom` and `--max-workload-*` flags; passing `standard` fails cleanly with the saved limits rather than silently clamping them.
+- **Budget, deadline & thermal halts:** Exhausting cumulative tokens, requests, or deadline pauses/fails safely with the checkpoint retained. Thermal warning (`85.0°C`) tightens batch sizing/budgets (`Elevated`); reaching the stop threshold (`95.0°C`) or `Critical` pressure pauses execution safely.
+
+#### Coverage & Synthesis Quality Reports
+
+- **Rendered-fit partitioning:** Oversized units are verified against the actual rendered prompt envelope and split along multi-file → AST/hunk → contiguous line-range boundaries so no hunk is silently dropped.
+- **Changed-line completeness:** `is_complete = true` requires `omitted_hunks == 0`, `omitted_changed_lines == 0`, `changed_line_gap_count == 0`, `duplicate_changed_line_assignments == 0`, and zero indivisible omissions. Completed units alone do **not** imply complete coverage, and incomplete candidates remain ineligible for Git commit approval.
+- **Bounded synthesis & corrections:** Stage-A chunks use stable `slot_id` mappings (`{"results":[{"slot_id":"...","bullet":"..."}]}`) enforcing exact set equality (4 slots/chunk for `<=4B` models, up to 8 for larger). Stage-B generates header/overview only. Cross-slot mismatches run in bounded, checkpointed `slot_id`-keyed correction chunks; failed corrections preserve the original bullet and warning.
+- **Read-only generation:** `commit generate` never stages, commits, pushes, or modifies Git state.
+
+#### Manual Testing Guide (Small Local Repository)
+
+No large repository is needed to verify every Extended/Custom workflow path:
+
+1. **Create a small test repo (e.g., 4–6 small files):**
+   ```bash
+   mkdir -p /tmp/commit_wl_test && cd /tmp/commit_wl_test
+   git init -b main && git config user.name Test && git config user.email t@example.com
+   echo seed > README.md && git add . && git commit -m "init"
+   for i in 1 2 3 4; do mkdir -p src/m$i; printf "pub fn f%d() -> u32 { %d }\n" $i $i > src/m$i/lib.rs; done
+   git add .
+   ```
+2. **Preview without calling any model:**
+   ```bash
+   commit generate --profile balanced --workload extended --model qwen2.5-coder:3b --strategy hierarchical --dry-run-plan --format json
+   ```
+3. **Confirm unapproved Extended fails closed (0 model calls):**
+   ```bash
+   commit generate --profile balanced --workload extended --model qwen2.5-coder:3b --strategy hierarchical
+   ```
+4. **Run with explicit Custom limits (low duration/token caps test limits safely):**
+   ```bash
+   commit generate --profile balanced --model qwen2.5-coder:3b --strategy hierarchical \
+     --workload custom --max-workload-input-tokens 65536 --max-workload-output-tokens 4096 \
+     --max-workload-duration-secs 300 --max-workload-units 16 --max-workload-batches 4 \
+     --approve-extended-workload
+   ```
+5. **Test cancellation & checkpoint recovery:** Press `Ctrl+C` after the first unit finishes, note the printed `Operation: op-...` ID and `Resume hint`, then resume with the same `--model`, `--profile`, `--workload`, and `--max-workload-*` flags plus `--resume <op-id>`. Verify `Reused:` is non-zero and completed units are not replayed.
+6. **Test safety rejections on the saved checkpoint:** Try resuming with a different `--model` or a larger `--max-workload-input-tokens` without `--approve-extended-workload` — both fail with zero model calls and leave the checkpoint untouched.
+7. **Test in TUI:** Run `commit tui --path /tmp/commit_wl_test`, press `R` to inspect/resume checkpoints, `p` to pause cleanly, or `e` on an over-budget error screen to explicitly approve `Extended`. Clean up with `rm -rf /tmp/commit_wl_test`.
+
+#### Known Extended-Workload Limitations
+
+- Large 76-file / 168-unit commits take ~15–20 minutes sequentially on laptop-class `qwen2.5-coder:3b` hardware and can pause cleanly at `95.0°C` CPU temperature.
+- Preflight input/output estimates remain heuristic (`chars/3` + schema framing); actual live input on `3B` has been ~25–35% lower than estimates while output can be slightly higher.
+- Small `3B` models can still produce occasional generic phrasing or cross-slot wording drift even when JSON schema and `slot_id` sets are exact; always review quality warnings before committing.
+- The 76-file live Custom test (`op-1798630820303`) was intentionally stopped at `164/168` units (`13/14` batches, `126/129` partitions) and is saved cleanly for optional manual resume; live completion of those final 4 units and Stage-A/B synthesis has not been recorded yet.
+
+Example TOML configuration:
+
+```toml
+profile = "Balanced"
+
+[workload]
+mode = "standard"
+
+[workload.extended]
+max_input_tokens = 524288
+max_output_tokens = 32768
+max_duration_seconds = 3600
+max_analysis_units = 256
+max_batches = 64
+```
+
+Repository-level `.commit.toml` may only tighten workload limits; it cannot escalate `standard` to `extended`/`custom` or weaken absolute safety ceilings (`WorkloadSafetyCeilings`).
+
+In the TUI, press `e` on an over-budget `Error` screen to explicitly approve the displayed `Extended` envelope (never activated automatically). Approved envelopes and cumulative token/time usage are persisted in checkpoints and verified strictly on resume.
 
 Commit uses schema-versioned TOML configuration:
 
