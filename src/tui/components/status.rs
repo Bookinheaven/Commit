@@ -87,6 +87,21 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTh
                 .last_result
                 .as_ref()
                 .and_then(|r| r.diagnostics.profile_recovery.as_ref())
+                .is_some_and(|rec| rec.extended_approval_preview.is_some())
+            {
+                &[
+                    ("e", "Approve Extended"),
+                    ("s", "Switch Profile"),
+                    ("r", "Retry"),
+                    ("R", "Recovery"),
+                    ("m", "Models"),
+                    ("Esc", "Back"),
+                    ("q", "Quit"),
+                ]
+            } else if state
+                .last_result
+                .as_ref()
+                .and_then(|r| r.diagnostics.profile_recovery.as_ref())
                 .is_some_and(|rec| !rec.alternatives.is_empty())
             {
                 &[

@@ -192,6 +192,13 @@ async fn async_main(cli: Cli) -> CliOutcome {
             path,
             model,
             profile,
+            workload,
+            approve_extended_workload,
+            max_workload_input_tokens,
+            max_workload_output_tokens,
+            max_workload_duration_secs,
+            max_workload_units,
+            max_workload_batches,
             count,
             context,
             convention,
@@ -201,6 +208,23 @@ async fn async_main(cli: Cli) -> CliOutcome {
             resume,
             format,
         } => {
+            let has_custom_flags = max_workload_input_tokens.is_some()
+                || max_workload_output_tokens.is_some()
+                || max_workload_duration_secs.is_some()
+                || max_workload_units.is_some()
+                || max_workload_batches.is_some();
+            let custom_workload = if has_custom_flags {
+                Some(commit::policy::CustomWorkloadLimits {
+                    max_input_tokens: max_workload_input_tokens,
+                    max_output_tokens: max_workload_output_tokens,
+                    max_duration_seconds: max_workload_duration_secs,
+                    max_analysis_units: max_workload_units,
+                    max_batches: max_workload_batches,
+                    max_requests: None,
+                })
+            } else {
+                None
+            };
             let overrides = CliOverrides {
                 model,
                 profile: profile.map(Into::into),
@@ -208,6 +232,9 @@ async fn async_main(cli: Cli) -> CliOutcome {
                 message_style: style.map(Into::into),
                 developer_context: context,
                 convention: convention.map(Into::into),
+                workload_mode: workload.map(Into::into),
+                custom_workload,
+                approve_extended_workload,
             };
             let eff = match load_effective_for_path(&path, &overrides) {
                 Ok(c) => c,
@@ -247,21 +274,44 @@ async fn async_main(cli: Cli) -> CliOutcome {
                 };
                 let out = match format.into() {
                     OutputFormat::Json => serde_json::to_string_pretty(&plan).unwrap_or_default(),
-                    OutputFormat::Text => format!(
-                        "Strategy: {:?}\nStaged files: {}\nAnalysis units: {} (max={})\nEstimated requests: {}\nEstimated prompt tokens: {} (approx, not provider-reported)\nMax input tokens: {}\nOperation input budget cap: {}\nOutput budget cap: {}\nPressure: {:?}\nWarnings: {}\nOmissions: {}\n",
-                        plan.strategy,
-                        plan.staged_file_count,
-                        plan.analysis_unit_count,
-                        plan.max_analysis_units,
-                        plan.estimated_request_count,
-                        plan.estimated_prompt_tokens,
-                        plan.max_input_tokens,
-                        plan.estimated_total_input_budget,
-                        plan.estimated_total_output_budget,
-                        plan.pressure_level,
-                        plan.warnings.len(),
-                        plan.known_omissions.len()
-                    ),
+                    OutputFormat::Text => {
+                        let mut txt = format!(
+                            "Strategy: {:?}\nWorkload mode: {:?} (requires_approval={})\nStaged files: {}\nAnalysis units: {} (max={})\nEstimated requests: {}\nEstimated prompt tokens: {} (approx, not provider-reported)\nMax input tokens: {}\nOperation input budget cap: {}\nOutput budget cap: {}\nPressure: {:?}\nWarnings: {}\nOmissions: {}\n",
+                            plan.strategy,
+                            plan.workload_mode,
+                            plan.requires_workload_approval,
+                            plan.staged_file_count,
+                            plan.analysis_unit_count,
+                            plan.max_analysis_units,
+                            plan.estimated_request_count,
+                            plan.estimated_prompt_tokens,
+                            plan.max_input_tokens,
+                            plan.estimated_total_input_budget,
+                            plan.estimated_total_output_budget,
+                            plan.pressure_level,
+                            plan.warnings.len(),
+                            plan.known_omissions.len()
+                        );
+                        if let Some(prev) = &plan.approval_preview {
+                            txt.push_str(&format!(
+                                "Approval preview ({:?} + {:?}): units={} partitions={} batches={} est_in={} est_out={} limits=(in<={}, out<={}, dur<={}s, units<={}, batches<={})\nTo approve explicitly: re-run with `--workload {} --approve-extended-workload`\n",
+                                prev.generation_profile,
+                                prev.requested_mode,
+                                prev.analysis_unit_count,
+                                prev.planned_partitions,
+                                prev.batch_count,
+                                prev.estimated_total_input_tokens,
+                                prev.estimated_total_output_tokens,
+                                prev.envelope.max_input_tokens,
+                                prev.envelope.max_output_tokens,
+                                prev.envelope.max_duration_secs,
+                                prev.envelope.max_analysis_units,
+                                prev.envelope.max_batches,
+                                prev.requested_mode.as_str(),
+                            ));
+                        }
+                        txt
+                    }
                 };
                 return CliOutcome {
                     exit_code: AppExitCode::Success,
@@ -354,20 +404,60 @@ async fn async_main(cli: Cli) -> CliOutcome {
                     commit::environment::ResourceMonitor::new(LocalSystemProbe),
                     cp_store,
                 );
+                let h_limits =
+                    commit::hierarchical::HierarchicalBudgetLimits::for_profile_and_workload(
+                        eff.profile,
+                        &eff.workload,
+                    );
+                let approval = if eff.approve_extended_workload
+                    && eff.workload.mode.requires_explicit_approval()
+                {
+                    match commit::git::GitBackend::capture_snapshot(&SubprocessGitBackend, &path) {
+                        Ok(snap) => {
+                            let env = eff
+                                .workload
+                                .to_envelope(&model_id, snap.fingerprint.as_str());
+                            let ts = commit::supervisor::system_time_to_epoch_ms(now);
+                            Some(commit::policy::WorkloadApproval::new(
+                                format!("cli-appr-{ts}"),
+                                ts,
+                                "cli:--approve-extended-workload",
+                                env,
+                            ))
+                        }
+                        Err(e) => {
+                            return CliOutcome {
+                                exit_code: AppExitCode::NotAGitRepoOrNoChanges,
+                                stdout: String::new(),
+                                stderr: format!(
+                                    "Error: failed to snapshot repository for approval binding: {e}\n"
+                                ),
+                            };
+                        }
+                    }
+                } else {
+                    None
+                };
                 let h_req = commit::hierarchical::HierarchicalAnalysisRequest {
                     operation_id: op_id,
                     model_id,
                     convention_rules: eff.convention_rules.clone(),
                     options: eff.generation_options.clone(),
-                    limits: commit::hierarchical::HierarchicalBudgetLimits::for_profile(
-                        eff.profile,
-                    ),
+                    limits: h_limits,
                     policy_inputs: eff.policy_inputs.clone(),
                 };
                 let res = if is_resuming {
-                    svc.execute_resume(&path, &h_req, &controls, now).await
+                    svc.execute_resume_with_approval(
+                        &path,
+                        &h_req,
+                        approval.as_ref(),
+                        &controls,
+                        now,
+                    )
+                    .await
                 } else {
-                    svc.execute(&path, &h_req, &controls, now).await
+                    svc.execute_with_approval(&path, &h_req, approval.as_ref(), &controls, now)
+                        .await
                 };
                 let exit = if res.final_state == commit::supervisor::OperationState::Completed
                     && !res.incomplete_coverage
@@ -452,6 +542,39 @@ async fn async_main(cli: Cli) -> CliOutcome {
                         res.remaining_output_token_budget,
                         res.checkpoint_retained,
                     ));
+                    stderr.push_str(&format!(
+                        "Coverage: hunks full={} partial={} omitted={}  changed_lines={}/{} omitted={} gaps={} dups={}\n",
+                        c.fully_represented_hunks,
+                        c.partially_represented_hunks,
+                        c.omitted_hunks,
+                        c.represented_changed_lines,
+                        c.total_changed_lines,
+                        c.omitted_changed_lines,
+                        c.changed_line_gap_count,
+                        c.duplicate_changed_line_assignments,
+                    ));
+                    if res.checkpoint_retained {
+                        stderr.push_str(&format!(
+                            "Resume hint: commit generate --resume {} --model {} --profile {} --workload {} (pass matching --max-workload-* flags for custom mode).\n",
+                            res.operation_id,
+                            h_req.model_id,
+                            format!("{:?}", h_req.limits.profile).to_ascii_lowercase(),
+                            h_req.limits.workload_mode.as_str(),
+                        ));
+                    }
+                }
+                if matches!(format.into(), OutputFormat::Text)
+                    && res.final_state == commit::supervisor::OperationState::Completed
+                    && res.incomplete_coverage
+                {
+                    let c = &res.coverage_report;
+                    stderr.push_str(&format!(
+                        "Warning: incomplete evidence coverage (omitted_hunks={}, omitted_changed_lines={}, gaps={}, dups={}) — Git commit approval is blocked.\n",
+                        c.omitted_hunks,
+                        c.omitted_changed_lines,
+                        c.changed_line_gap_count,
+                        c.duplicate_changed_line_assignments,
+                    ));
                 }
                 if matches!(format.into(), OutputFormat::Text)
                     && let Some(generation) = &res.final_generation
@@ -491,7 +614,25 @@ async fn async_main(cli: Cli) -> CliOutcome {
                             ));
                         }
                     }
-                    if let Some(alt) = rec.alternatives.first() {
+                    if let Some(prev) = &rec.extended_approval_preview {
+                        stderr.push_str(&format!(
+                            "Extended approval available ({:?} + {:?}): est_in={} est_out={} limits=(in<={}, out<={}, dur<={}s, units<={}, batches<={}).\n",
+                            prev.generation_profile,
+                            prev.requested_mode,
+                            prev.estimated_total_input_tokens,
+                            prev.estimated_total_output_tokens,
+                            prev.envelope.max_input_tokens,
+                            prev.envelope.max_output_tokens,
+                            prev.envelope.max_duration_secs,
+                            prev.envelope.max_analysis_units,
+                            prev.envelope.max_batches,
+                        ));
+                        stderr.push_str(&format!(
+                            "Hint: explicitly approve with `--profile {} --workload {} --approve-extended-workload`.\n",
+                            format!("{:?}", prev.generation_profile).to_ascii_lowercase(),
+                            prev.requested_mode.as_str(),
+                        ));
+                    } else if let Some(alt) = rec.alternatives.first() {
                         let flag = format!("{:?}", alt.profile).to_ascii_lowercase();
                         stderr.push_str(&format!(
                             "Hint: re-run with `--profile {flag}` (max {} units, ~{} provider requests) or `--strategy single`.\n",
@@ -502,6 +643,24 @@ async fn async_main(cli: Cli) -> CliOutcome {
                             "Hint: no configured profile fits this workload under current resource limits; try `--strategy single` or stage fewer files.\n",
                         );
                     }
+                } else if let Some(prev) = &res.workload_approval_preview {
+                    stderr.push_str(&format!(
+                        "Approval required ({:?} + {:?}): est_in={} est_out={} limits=(in<={}, out<={}, dur<={}s, units<={}, batches<={}).\n",
+                        prev.generation_profile,
+                        prev.requested_mode,
+                        prev.estimated_total_input_tokens,
+                        prev.estimated_total_output_tokens,
+                        prev.envelope.max_input_tokens,
+                        prev.envelope.max_output_tokens,
+                        prev.envelope.max_duration_secs,
+                        prev.envelope.max_analysis_units,
+                        prev.envelope.max_batches,
+                    ));
+                    stderr.push_str(&format!(
+                        "Hint: re-run with `--profile {} --workload {} --approve-extended-workload` to approve this exact finite envelope.\n",
+                        format!("{:?}", prev.generation_profile).to_ascii_lowercase(),
+                        prev.requested_mode.as_str(),
+                    ));
                 }
                 return CliOutcome {
                     exit_code: exit,

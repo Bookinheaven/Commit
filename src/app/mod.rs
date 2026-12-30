@@ -724,8 +724,11 @@ where
     let snap = git.capture_snapshot(repo_path).map_err(|e| e.to_string())?;
     let parsed = parse_snapshot_diff(&snap).map_err(|e| e.to_string())?;
     let analysis = crate::analysis::analyze_staged_changes(git, &snap, &parsed);
-    let limits = crate::hierarchical::HierarchicalBudgetLimits::for_profile(effective_cfg.profile);
-    let unit_plan =
+    let limits = crate::hierarchical::HierarchicalBudgetLimits::for_profile_and_workload(
+        effective_cfg.profile,
+        &effective_cfg.workload,
+    );
+    let raw_unit_plan =
         crate::hierarchical::build_analysis_unit_plan(&snap, &parsed, &analysis, &limits);
     let monitor = ResourceMonitor::new(probe);
     let assessment = monitor.assess_environment(provider, cancel).await;
@@ -745,23 +748,49 @@ where
     let uncompiled_est = (parsed.raw_byte_len / crate::context::DEFAULT_CHARS_PER_TOKEN)
         .max(1)
         .saturating_add(env_tokens);
-    let est_prompt_tokens = crate::context::compile_context_with_default_estimator(
-        &snap,
-        &parsed,
-        &analysis,
-        &prelim
-            .to_preliminary_budget()
-            .with_prompt_envelope(env_tokens),
-    )
-    .map(|pkg| {
-        let compiled_est = pkg.cost.estimated_input_tokens.saturating_add(env_tokens);
-        if pkg.stats.omitted_hunks > 0 || pkg.stats.partial_hunks > 0 {
-            compiled_est.max(uncompiled_est)
-        } else {
-            compiled_est
-        }
-    })
-    .unwrap_or(uncompiled_est);
+    let (est_prompt_tokens, single_pass_complete) =
+        crate::context::compile_context_with_default_estimator(
+            &snap,
+            &parsed,
+            &analysis,
+            &prelim
+                .to_preliminary_budget()
+                .with_prompt_envelope(env_tokens),
+        )
+        .map(|pkg| {
+            let compiled_est = pkg.cost.estimated_input_tokens.saturating_add(env_tokens);
+            let is_complete = pkg.stats.omitted_hunks == 0 && pkg.stats.partial_hunks == 0;
+            let est = if !is_complete {
+                compiled_est.max(uncompiled_est)
+            } else {
+                compiled_est
+            };
+            (est, is_complete)
+        })
+        .unwrap_or((uncompiled_est, false));
+
+    // Only run rendered-fit hierarchical refinement when the change genuinely exceeds
+    // single-pass capacity — never split a small single-file change that already compiles
+    // completely in single-pass.
+    let needs_hierarchical_refine = raw_unit_plan.units.len() > 1
+        || (!single_pass_complete
+            && est_prompt_tokens > prelim.max_estimated_input_tokens.saturating_mul(3) / 4);
+    let unit_plan = if needs_hierarchical_refine {
+        let (eff_limits_pre, _) = limits.adjust_for_pressure(prelim.pressure_level);
+        let (refined, _part_diag) = crate::hierarchical::refine_unit_plan_for_rendered_budget(
+            &snap,
+            &parsed,
+            &analysis,
+            raw_unit_plan,
+            prelim.max_estimated_input_tokens,
+            prelim.max_serialized_bytes,
+            eff_limits_pre.per_unit_output_tokens,
+            prelim.safety_margin_tokens,
+        );
+        refined
+    } else {
+        raw_unit_plan
+    };
 
     Ok(crate::hierarchical::build_dry_run_plan(
         &unit_plan,

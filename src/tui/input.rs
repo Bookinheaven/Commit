@@ -25,6 +25,7 @@ pub enum UiAction {
     OpenModelSelection,
     OpenRecovery,
     SwitchProfileAndRetry,
+    ApproveExtendedAndRetry,
     ResumeCheckpoint,
     RequestDiscardCheckpoint,
     ConfirmDiscardYes,
@@ -156,6 +157,7 @@ pub fn map_key_event(screen: TuiScreen, key: KeyEvent) -> UiAction {
         },
         TuiScreen::Error => match key.code {
             KeyCode::Char('s') => UiAction::SwitchProfileAndRetry,
+            KeyCode::Char('e') => UiAction::ApproveExtendedAndRetry,
             KeyCode::Char('r') => UiAction::Regenerate,
             KeyCode::Char('R') => UiAction::OpenRecovery,
             KeyCode::Char('m') => UiAction::OpenModelSelection,

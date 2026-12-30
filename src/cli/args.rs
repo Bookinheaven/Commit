@@ -3,7 +3,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use commit::app::OutputFormat;
 use commit::generation::{CommitConvention, MessageStyle};
-use commit::policy::ResourceProfile;
+use commit::policy::{ResourceProfile, WorkloadMode};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -34,6 +34,26 @@ impl From<ProfileArg> for ResourceProfile {
             ProfileArg::Simple => ResourceProfile::Simple,
             ProfileArg::Balanced => ResourceProfile::Balanced,
             ProfileArg::Quality => ResourceProfile::Quality,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum WorkloadArg {
+    /// Default per-profile cumulative budgets.
+    Standard,
+    /// Large-commit cumulative budgets (requires explicit approval).
+    Extended,
+    /// Bounded user-configured cumulative budgets (requires explicit approval).
+    Custom,
+}
+
+impl From<WorkloadArg> for WorkloadMode {
+    fn from(v: WorkloadArg) -> Self {
+        match v {
+            WorkloadArg::Standard => WorkloadMode::Standard,
+            WorkloadArg::Extended => WorkloadMode::Extended,
+            WorkloadArg::Custom => WorkloadMode::Custom,
         }
     }
 }
@@ -108,6 +128,27 @@ pub(crate) enum Commands {
         /// Resource profile controlling analysis effort and budgets.
         #[arg(long, value_enum)]
         profile: Option<ProfileArg>,
+        /// Workload policy controlling cumulative operation budgets (independent of profile).
+        #[arg(long, value_enum)]
+        workload: Option<WorkloadArg>,
+        /// Explicitly approve the finite Extended/Custom workload envelope for this run.
+        #[arg(long)]
+        approve_extended_workload: bool,
+        /// Optional finite cumulative input-token cap for Extended/Custom workload modes.
+        #[arg(long)]
+        max_workload_input_tokens: Option<u64>,
+        /// Optional finite cumulative output-token cap for Extended/Custom workload modes.
+        #[arg(long)]
+        max_workload_output_tokens: Option<u64>,
+        /// Optional finite operation deadline (seconds) for Extended/Custom workload modes.
+        #[arg(long)]
+        max_workload_duration_secs: Option<u64>,
+        /// Optional finite max analysis units for Extended/Custom workload modes.
+        #[arg(long)]
+        max_workload_units: Option<usize>,
+        /// Optional finite max sequential batches for Extended/Custom workload modes.
+        #[arg(long)]
+        max_workload_batches: Option<usize>,
         /// Number of sequential candidates to generate (1-5).
         #[arg(long)]
         count: Option<usize>,

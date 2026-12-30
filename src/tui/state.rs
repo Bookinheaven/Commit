@@ -265,6 +265,9 @@ pub struct TuiState {
     pub profile: ResourceProfile,
     pub default_profile: ResourceProfile,
     pub one_time_profile_override: Option<ResourceProfile>,
+    /// Workload mode governing cumulative budgets (strictly separate from `profile`).
+    pub workload_mode: crate::policy::WorkloadMode,
+    pub approved_workload_envelope: Option<crate::policy::WorkloadEnvelope>,
     pub convention_label: String,
     pub candidate_count: usize,
     pub ollama_available: bool,
@@ -342,6 +345,8 @@ impl TuiState {
             profile,
             default_profile: profile,
             one_time_profile_override: None,
+            workload_mode: crate::policy::WorkloadMode::Standard,
+            approved_workload_envelope: None,
             convention_label,
             candidate_count,
             ollama_available: false,

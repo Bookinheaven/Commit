@@ -673,10 +673,45 @@ fn handle_ui_action<C: ClipboardBackend>(
         UiAction::StartGeneration
         | UiAction::Regenerate
         | UiAction::SubmitFeedback
-        | UiAction::SwitchProfileAndRetry => {
+        | UiAction::SwitchProfileAndRetry
+        | UiAction::ApproveExtendedAndRetry => {
             if state.active_generation {
                 return;
             }
+            let approved_extended_env = if matches!(action, UiAction::ApproveExtendedAndRetry) {
+                let prev = state
+                    .last_result
+                    .as_ref()
+                    .and_then(|r| r.diagnostics.profile_recovery.as_ref())
+                    .and_then(|rec| rec.extended_approval_preview.clone());
+                let Some(preview) = prev else {
+                    state.set_banner(
+                        BannerKind::Warning,
+                        "No Extended workload approval preview is available for this plan.",
+                    );
+                    return;
+                };
+                state.workload_mode = preview.requested_mode;
+                state.approved_workload_envelope = Some(preview.envelope.clone());
+                state.set_banner(
+                    BannerKind::Info,
+                    format!(
+                        "Approved {:?} + {:?} (in<={}, out<={}, dur<={}s, units<={}, batches<={}).",
+                        preview.generation_profile,
+                        preview.requested_mode,
+                        preview.envelope.max_input_tokens,
+                        preview.envelope.max_output_tokens,
+                        preview.envelope.max_duration_secs,
+                        preview.envelope.max_analysis_units,
+                        preview.envelope.max_batches,
+                    ),
+                );
+                Some(preview.envelope)
+            } else {
+                state.workload_mode = effective_cfg.workload.mode;
+                state.approved_workload_envelope = None;
+                None
+            };
             let one_time_override = if matches!(action, UiAction::SwitchProfileAndRetry) {
                 let alt = state
                     .last_result
@@ -744,6 +779,19 @@ fn handle_ui_action<C: ClipboardBackend>(
             if let Some(override_profile) = one_time_override {
                 cfg.profile = override_profile;
                 cfg.policy_inputs.global_prefs.profile = Some(override_profile);
+            }
+            if let Some(env) = approved_extended_env {
+                cfg.workload = crate::policy::ResolvedWorkloadLimits {
+                    mode: env.mode,
+                    profile: cfg.profile,
+                    max_input_tokens: env.max_input_tokens,
+                    max_output_tokens: env.max_output_tokens,
+                    max_duration_secs: env.max_duration_secs,
+                    max_analysis_units: env.max_analysis_units,
+                    max_batches: env.max_batches,
+                    max_requests: env.max_requests,
+                };
+                cfg.approve_extended_workload = true;
             }
             if let Some(sel) = &state.selected_model {
                 cfg.preferred_model = Some(sel.clone());
@@ -852,17 +900,52 @@ fn handle_ui_action<C: ClipboardBackend>(
                         crate::environment::ResourceMonitor::new(LocalSystemProbe),
                         store_opt,
                     );
+                    let h_limits =
+                        crate::hierarchical::HierarchicalBudgetLimits::for_profile_and_workload(
+                            cfg.profile,
+                            &cfg.workload,
+                        );
+                    let approval = if cfg.approve_extended_workload
+                        && cfg.workload.mode.requires_explicit_approval()
+                    {
+                        match crate::git::GitBackend::capture_snapshot(
+                            &SubprocessGitBackend,
+                            &repo_buf,
+                        ) {
+                            Ok(snap) => {
+                                let env = cfg
+                                    .workload
+                                    .to_envelope(&model_id, snap.fingerprint.as_str());
+                                let ts = crate::supervisor::system_time_to_epoch_ms(now);
+                                Some(crate::policy::WorkloadApproval::new(
+                                    format!("tui-appr-{ts}"),
+                                    ts,
+                                    "tui:key_e",
+                                    env,
+                                ))
+                            }
+                            Err(_) => None,
+                        }
+                    } else {
+                        None
+                    };
                     let h_req = crate::hierarchical::HierarchicalAnalysisRequest {
                         operation_id: op_id,
                         model_id,
                         convention_rules: cfg.convention_rules.clone(),
                         options: cfg.generation_options.clone(),
-                        limits: crate::hierarchical::HierarchicalBudgetLimits::for_profile(
-                            cfg.profile,
-                        ),
+                        limits: h_limits,
                         policy_inputs: cfg.policy_inputs.clone(),
                     };
-                    let h_res = svc.execute(&repo_buf, &h_req, &controls_bg, now).await;
+                    let h_res = svc
+                        .execute_with_approval(
+                            &repo_buf,
+                            &h_req,
+                            approval.as_ref(),
+                            &controls_bg,
+                            now,
+                        )
+                        .await;
                     crate::app::hierarchical_into_generation_result(h_res)
                 } else {
                     let primary_task = TaskRequirements::for_purpose(TaskPurpose::PrimaryGenerator);

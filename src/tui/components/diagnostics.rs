@@ -367,7 +367,38 @@ pub fn render_error(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: 
                 )));
             }
         }
-        if let Some(alt) = rec.alternatives.first() {
+        if let Some(prev) = &rec.extended_approval_preview {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "Extended workload approval available ({:?} + {:?}): est in={} out={}  limits=(in<={}, out<={}, dur<={}s, units<={}, batches<={})",
+                    prev.generation_profile,
+                    prev.requested_mode,
+                    prev.estimated_total_input_tokens,
+                    prev.estimated_total_output_tokens,
+                    prev.envelope.max_input_tokens,
+                    prev.envelope.max_output_tokens,
+                    prev.envelope.max_duration_secs,
+                    prev.envelope.max_analysis_units,
+                    prev.envelope.max_batches,
+                ),
+                theme.accent,
+            )));
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "Units: {} ({} partitions, {} batches, sequential)  ·  {}",
+                    prev.analysis_unit_count,
+                    prev.planned_partitions,
+                    prev.batch_count,
+                    prev.estimated_duration_note,
+                ),
+                theme.muted,
+            )));
+            lines.push(Line::from(Span::styled(
+                "Next: press e to explicitly approve Extended and retry, r to retry Standard, m to switch models, R for checkpoints, or Esc to go back.",
+                theme.muted,
+            )));
+        } else if let Some(alt) = rec.alternatives.first() {
             lines.push(Line::from(Span::styled(
                 format!(
                     "Available action: Switch to {:?} for this generation (one-time override; saved config unchanged)",
