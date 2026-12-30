@@ -463,13 +463,22 @@ impl AiProvider for OllamaProvider {
 
         let status = resp.status();
         if !status.is_success() {
-            let body = tokio::select! {
+            let err = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => Vec::new(),
-                _ = tokio::time::sleep_until(deadline) => Vec::new(),
-                b = resp.bytes() => b.map(|v| v.to_vec()).unwrap_or_default(),
+                _ = cancel.cancelled() => ProviderError::simple(
+                    ProviderErrorKind::Cancelled,
+                    "cancelled while reading HTTP error response",
+                ),
+                _ = tokio::time::sleep_until(deadline) => ProviderError::simple(
+                    ProviderErrorKind::RequestTimeout,
+                    "timed out while reading HTTP error response",
+                ),
+                b = resp.bytes() => {
+                    let body = b.map(|v| v.to_vec()).unwrap_or_default();
+                    http_status_error(status, &body)
+                }
             };
-            let mut err = http_status_error(status, &body);
+            let mut err = err;
             let metrics = PartialMetricsTracker::new(started_at).snapshot(None, None, None, None);
             err.metrics = Some(Box::new(metrics.clone()));
             on_event(ProviderEvent::Failed {

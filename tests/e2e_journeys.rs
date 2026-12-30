@@ -386,6 +386,7 @@ async fn journey_6_checkpoint_recovery_resumes_cleanly_and_invalidates_stale_sna
         created_at_epoch_ms: now_ms,
         updated_at_epoch_ms: now_ms,
         status: CheckpointStatus::Paused,
+        execution_metadata: Default::default(),
     };
     store.save(&record).unwrap();
 

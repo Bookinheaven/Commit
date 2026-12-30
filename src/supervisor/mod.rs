@@ -5,9 +5,10 @@ pub mod lifecycle;
 pub mod runner;
 
 pub use checkpoint::{
-    CHECKPOINT_SCHEMA_VERSION, CheckpointInspection, CheckpointInspectionIssue, CheckpointRecord,
-    CheckpointScanResult, CheckpointStagePlan, CheckpointStatus, CheckpointStore,
-    compute_repo_identity_fingerprint, system_time_to_epoch_ms, validate_operation_id,
+    CHECKPOINT_SCHEMA_VERSION, CheckpointExecutionMetadata, CheckpointInspection,
+    CheckpointInspectionIssue, CheckpointRecord, CheckpointScanResult, CheckpointStagePlan,
+    CheckpointStatus, CheckpointStore, compute_repo_identity_fingerprint, system_time_to_epoch_ms,
+    validate_operation_id,
 };
 pub use lifecycle::{
     ExecutionFailureKind, OperationEvent, OperationEventKind, OperationState, PartialStageOutput,

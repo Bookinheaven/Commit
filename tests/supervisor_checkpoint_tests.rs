@@ -899,6 +899,7 @@ async fn test_21_22_23_24_25_39_snapshot_invalidation_and_repo_mismatch() {
         created_at_epoch_ms: 100_000_000,
         updated_at_epoch_ms: 100_000_000,
         status: CheckpointStatus::Paused,
+        execution_metadata: Default::default(),
     };
     store.save(&cp).unwrap();
     assert!(matches!(
@@ -1006,6 +1007,7 @@ fn test_31_32_33_34_35_38_40_checkpoint_integrity_perms_ttl_and_privacy() {
         created_at_epoch_ms: 200_000_000,
         updated_at_epoch_ms: 200_000_000,
         status: CheckpointStatus::Paused,
+        execution_metadata: Default::default(),
     };
 
     // 31. Atomic save/load.

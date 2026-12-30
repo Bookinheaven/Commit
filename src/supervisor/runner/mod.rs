@@ -1,20 +1,30 @@
-//! Execution supervisor coordinating preparation, sequential stage execution,
-//! pause/resume, cancellation, snapshot consistency, runtime policy checks, and checkpoints.
+//! Supervised execution coordinator managing stage lifecycle, policy reassessment,
+//! cancellation, pause/cooldown, and checkpointed recovery.
+//!
+//! Cohesive submodules:
+//! - [`controls`] — `ExecutionControls`, `SupervisorConfig`, `StageRequestFactory`, result types.
+//! - [`transitions`] — state-transition helpers, cancellation error builder, event emission.
 
-use crate::analysis::{StructuralAnalysis, analyze_staged_changes};
+mod controls;
+mod transitions;
+
+pub use controls::{
+    ExecutionControls, ExecutionResult, PreparedExecution, StageRequestContext,
+    StageRequestFactory, SupervisorConfig, create_event_channel,
+};
+use transitions::{
+    cancel_error, emit_event, mark_remaining_skipped, to_vec_states, transition_op,
+    transition_stage,
+};
+
+use crate::analysis::analyze_staged_changes;
 use crate::context::{ContextPackage, compile_context_with_default_estimator};
-use crate::diff::{ParsedStagedDiff, parse_snapshot_diff};
+use crate::diff::parse_snapshot_diff;
 use crate::environment::{EnvironmentAssessment, ResourceMonitor, SystemProbe};
-use crate::git::{GitBackend, RepositorySnapshot};
-use crate::policy::{
-    EffectivePolicyInputs, ExecutionDisposition, FinalExecutionPolicy, PreliminaryPolicy,
-    evaluate_preliminary_policy,
-};
-use crate::provider::{AiProvider, ProviderErrorKind, ProviderRequest};
-use crate::routing::{
-    RouteDecision, RoutePlan, RouteStage, RoutingConstraints, RoutingPreferences, TaskRequirements,
-    evaluate_model_capability, plan_route,
-};
+use crate::git::GitBackend;
+use crate::policy::{ExecutionDisposition, FinalExecutionPolicy};
+use crate::provider::{AiProvider, ProviderErrorKind};
+use crate::routing::{RouteDecision, RoutePlan, RouteStage, evaluate_model_capability, plan_route};
 use crate::supervisor::checkpoint::{
     CHECKPOINT_SCHEMA_VERSION, CheckpointRecord, CheckpointStagePlan, CheckpointStatus,
     CheckpointStore, compute_repo_identity_fingerprint, system_time_to_epoch_ms,
@@ -22,15 +32,12 @@ use crate::supervisor::checkpoint::{
 };
 use crate::supervisor::lifecycle::{
     ExecutionFailureKind, OperationEvent, OperationEventKind, OperationState, PartialStageOutput,
-    PauseMode, StageOutput, StageState, SupervisorError, validate_operation_transition,
-    validate_stage_transition,
+    PauseMode, StageOutput, StageState, SupervisorError,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
-use tokio_util::sync::CancellationToken;
 
 /// Default bounded capacity for the supervisor event stream.
 pub const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 128;
@@ -43,174 +50,6 @@ pub const DEFAULT_THERMAL_COOLDOWN_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Default maximum number of thermal pause-and-resume cycles allowed per stage.
 pub const DEFAULT_MAX_THERMAL_PAUSES_PER_STAGE: usize = 5;
-
-/// Inputs supplied to a [`StageRequestFactory`] to build one stage's request.
-pub struct StageRequestContext<'a> {
-    pub stage: &'a RouteStage,
-    pub context_package: &'a ContextPackage,
-    pub completed_stages: &'a [StageOutput],
-    pub requirements: &'a TaskRequirements,
-    pub final_policy: &'a FinalExecutionPolicy,
-}
-
-/// Separation boundary between orchestration (M5.4) and prompt construction (future milestone).
-pub trait StageRequestFactory: Send + Sync {
-    fn build_request(
-        &self,
-        ctx: &StageRequestContext<'_>,
-    ) -> Result<ProviderRequest, SupervisorError>;
-}
-
-/// Configuration controlling bounded resources, deadlines, and checkpoint retention.
-#[derive(Debug, Clone)]
-pub struct SupervisorConfig {
-    pub event_channel_capacity: usize,
-    pub overall_deadline: Duration,
-    pub checkpoint_ttl: Duration,
-    pub delete_checkpoint_on_cancel: bool,
-    pub delete_checkpoint_on_complete: bool,
-    pub constraints: RoutingConstraints,
-    pub routing_preferences: RoutingPreferences,
-    pub policy_inputs: EffectivePolicyInputs,
-    pub primary_task: TaskRequirements,
-    /// Estimated prompt-envelope overhead (system, rules, IDs, framing) reserved
-    /// before context compilation so evidence does not crowd out the request envelope.
-    pub prompt_envelope_tokens: u64,
-}
-
-impl SupervisorConfig {
-    pub fn new(primary_task: TaskRequirements) -> Self {
-        Self {
-            event_channel_capacity: DEFAULT_EVENT_CHANNEL_CAPACITY,
-            overall_deadline: Duration::from_secs(300),
-            checkpoint_ttl: Duration::from_secs(24 * 60 * 60),
-            delete_checkpoint_on_cancel: true,
-            delete_checkpoint_on_complete: true,
-            constraints: RoutingConstraints::default(),
-            routing_preferences: RoutingPreferences::default(),
-            policy_inputs: EffectivePolicyInputs::default(),
-            primary_task,
-            prompt_envelope_tokens: 0,
-        }
-    }
-}
-
-/// Cloneable control handle allowing callers to request pause or cancel operation/stage.
-#[derive(Debug, Clone)]
-pub struct ExecutionControls {
-    op_cancel: CancellationToken,
-    pause_mode: Arc<Mutex<Option<PauseMode>>>,
-    active_stage_cancel: Arc<Mutex<Option<(usize, CancellationToken)>>>,
-}
-
-impl Default for ExecutionControls {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ExecutionControls {
-    pub fn new() -> Self {
-        Self {
-            op_cancel: CancellationToken::new(),
-            pause_mode: Arc::new(Mutex::new(None)),
-            active_stage_cancel: Arc::new(Mutex::new(None)),
-        }
-    }
-
-    /// Construct controls backed by an existing operation cancellation token.
-    pub fn with_cancellation_token(token: CancellationToken) -> Self {
-        Self {
-            op_cancel: token,
-            pause_mode: Arc::new(Mutex::new(None)),
-            active_stage_cancel: Arc::new(Mutex::new(None)),
-        }
-    }
-
-    pub fn operation_token(&self) -> CancellationToken {
-        self.op_cancel.clone()
-    }
-
-    /// Cancel the entire operation (propagates into the active stage).
-    pub fn cancel_operation(&self) {
-        self.op_cancel.cancel();
-        if let Some((_, tok)) = self.active_stage_cancel.lock().unwrap().as_ref() {
-            tok.cancel();
-        }
-    }
-
-    /// Cancel ONLY the currently running stage (if matching `stage_id`), leaving the operation token intact.
-    pub fn cancel_stage(&self, stage_id: usize) {
-        if let Some((active_id, tok)) = self.active_stage_cancel.lock().unwrap().as_ref()
-            && *active_id == stage_id
-        {
-            tok.cancel();
-        }
-    }
-
-    /// Request a graceful or cancel-and-pause stop.
-    pub fn request_pause(&self, mode: PauseMode) {
-        *self.pause_mode.lock().unwrap() = Some(mode);
-        if mode == PauseMode::CancelAndPause
-            && let Some((_, tok)) = self.active_stage_cancel.lock().unwrap().as_ref()
-        {
-            tok.cancel();
-        }
-    }
-
-    fn take_pause_request(&self) -> Option<PauseMode> {
-        self.pause_mode.lock().unwrap().take()
-    }
-
-    fn current_pause_request(&self) -> Option<PauseMode> {
-        *self.pause_mode.lock().unwrap()
-    }
-
-    fn set_active_stage_token(&self, stage_id: usize, token: CancellationToken) {
-        *self.active_stage_cancel.lock().unwrap() = Some((stage_id, token));
-    }
-
-    fn clear_active_stage_token(&self) {
-        *self.active_stage_cancel.lock().unwrap() = None;
-    }
-}
-
-/// Output of the preparation phase before any model inference starts.
-pub struct PreparedExecution {
-    pub operation_id: String,
-    pub repo_identity_fingerprint: String,
-    pub snapshot: RepositorySnapshot,
-    pub parsed_diff: ParsedStagedDiff,
-    pub analysis: StructuralAnalysis,
-    pub context_package: ContextPackage,
-    pub assessment: EnvironmentAssessment,
-    pub preliminary_policy: PreliminaryPolicy,
-    pub route_decision: RouteDecision,
-    pub state: OperationState,
-    pub created_at: SystemTime,
-}
-
-/// Final outcome returned by `execute` or `resume_from_checkpoint`.
-#[derive(Debug, Clone)]
-pub struct ExecutionResult {
-    pub operation_id: String,
-    pub final_state: OperationState,
-    pub failure_kind: Option<ExecutionFailureKind>,
-    pub message: Option<String>,
-    pub completed_stages: Vec<StageOutput>,
-    pub stage_states: Vec<(usize, StageState)>,
-    pub failed_stage_id: Option<usize>,
-    pub partial_output: Option<PartialStageOutput>,
-    pub checkpoint_retained: bool,
-    pub diagnostics: Vec<String>,
-}
-
-/// Create a bounded event channel suitable for observing supervisor lifecycle updates.
-pub fn create_event_channel(
-    capacity: usize,
-) -> (mpsc::Sender<OperationEvent>, mpsc::Receiver<OperationEvent>) {
-    mpsc::channel(capacity.max(1))
-}
 
 /// Reusable orchestrator connecting M4.1–M5.3 components without owning prompts or UI.
 pub struct ExecutionSupervisor<G, P, S>
@@ -536,6 +375,7 @@ where
             created_at_epoch_ms: created_ms,
             updated_at_epoch_ms: system_time_to_epoch_ms(now),
             status: CheckpointStatus::Active,
+            execution_metadata: Default::default(),
         };
 
         self.run_stages(
@@ -839,7 +679,12 @@ where
             .monitor
             .assess_environment(Some(&self.provider), &op_cancel)
             .await;
-        let prelim = evaluate_preliminary_policy(&self.config.policy_inputs, &assessment, now);
+        let prelim = crate::policy::evaluate_preliminary_policy_for_model(
+            &self.config.policy_inputs,
+            &assessment,
+            self.config.routing_preferences.pinned_model.as_deref(),
+            now,
+        );
         let parsed_diff =
             parse_snapshot_diff(&snapshot).map_err(|e| SupervisorError::Diff(e.to_string()))?;
         let analysis = analyze_staged_changes(&self.git, &snapshot, &parsed_diff);
@@ -1175,26 +1020,21 @@ where
                     }
                     Err((kind, reason)) => {
                         diagnostics.push(reason.clone());
+                        // Keep stage resumable (`RestartRequired`) and remaining stages `Pending`
+                        // when saving a resumable `Paused` checkpoint (never trap them in terminal
+                        // `Failed`/`Skipped` states that reject transitions on resume).
                         let _ = transition_stage(
                             stage_states,
                             stage,
-                            StageState::Failed,
+                            StageState::RestartRequired,
                             &op_id,
                             now,
                             &reason,
                             events,
                         );
-                        mark_remaining_skipped(
-                            stage_states,
-                            &plan.stages,
-                            stage.stage_id,
-                            &op_id,
-                            now,
-                            events,
-                        );
                         let _ = transition_op(
                             &mut prepared.state,
-                            OperationState::Failed,
+                            OperationState::Paused,
                             &op_id,
                             now,
                             &reason,
@@ -1205,7 +1045,7 @@ where
                             stage_states,
                             &completed_stages,
                             Some(stage.stage_id),
-                            None,
+                            Some(stage.stage_id),
                             CheckpointStatus::Paused,
                             now,
                         );
@@ -1426,7 +1266,7 @@ where
 
                     if thermal_pause_count > self.max_thermal_pauses_per_stage {
                         let msg = format!(
-                            "paused after exceeding maximum thermal pause cycles ({}) for stage #{}: CPU reached {hit_temp_c:.1}C ({sensor_src}, stop={cpu_temp_stop_c:.1}C); checkpoint retained",
+                            "paused after reaching maximum thermal pause cycles ({}) for stage #{}: CPU reached {hit_temp_c:.1}C ({sensor_src}, stop={cpu_temp_stop_c:.1}C); checkpoint retained",
                             self.max_thermal_pauses_per_stage, stage.stage_id
                         );
                         diagnostics.push(msg.clone());
@@ -1670,6 +1510,23 @@ where
 
             match provider_result {
                 Ok(resp) => {
+                    if resp.done_reason.as_deref() == Some("length") {
+                        let msg = format!(
+                            "stage #{} reached output-token limit (done_reason='length'); output may be truncated",
+                            stage.stage_id
+                        );
+                        diagnostics.push(msg.clone());
+                        emit_event(
+                            events,
+                            &op_id,
+                            now,
+                            Some(stage.stage_id),
+                            OperationEventKind::Warning {
+                                code: "output_truncated_length",
+                                message: msg,
+                            },
+                        );
+                    }
                     let output = StageOutput {
                         stage_id: stage.stage_id,
                         role_name: stage.role_name.clone(),
@@ -2317,138 +2174,5 @@ where
                 now,
             )
         }
-    }
-}
-
-fn to_vec_states(map: &BTreeMap<usize, StageState>) -> Vec<(usize, StageState)> {
-    map.iter().map(|(&id, &st)| (id, st)).collect()
-}
-
-fn transition_op(
-    current: &mut OperationState,
-    next: OperationState,
-    op_id: &str,
-    now: SystemTime,
-    detail: &str,
-    events: Option<&mpsc::Sender<OperationEvent>>,
-) -> Result<(), SupervisorError> {
-    validate_operation_transition(*current, next)?;
-    let from = *current;
-    *current = next;
-    emit_event(
-        events,
-        op_id,
-        now,
-        None,
-        OperationEventKind::OperationStateChanged {
-            from,
-            to: next,
-            detail: detail.to_string(),
-        },
-    );
-    Ok(())
-}
-
-fn transition_stage(
-    states: &mut BTreeMap<usize, StageState>,
-    stage: &RouteStage,
-    next: StageState,
-    op_id: &str,
-    now: SystemTime,
-    detail: &str,
-    events: Option<&mpsc::Sender<OperationEvent>>,
-) -> Result<(), SupervisorError> {
-    let from = states
-        .get(&stage.stage_id)
-        .copied()
-        .unwrap_or(StageState::Pending);
-    validate_stage_transition(stage.stage_id, from, next)?;
-    states.insert(stage.stage_id, next);
-    emit_event(
-        events,
-        op_id,
-        now,
-        Some(stage.stage_id),
-        OperationEventKind::StageStateChanged {
-            stage_id: stage.stage_id,
-            role_name: stage.role_name.clone(),
-            from,
-            to: next,
-            detail: detail.to_string(),
-        },
-    );
-    Ok(())
-}
-
-fn mark_remaining_skipped(
-    states: &mut BTreeMap<usize, StageState>,
-    stages: &[RouteStage],
-    after_stage_id: usize,
-    op_id: &str,
-    now: SystemTime,
-    events: Option<&mpsc::Sender<OperationEvent>>,
-) {
-    let mut past = false;
-    for s in stages {
-        if s.stage_id == after_stage_id {
-            past = true;
-            continue;
-        }
-        if past && states.get(&s.stage_id) == Some(&StageState::Pending) {
-            let _ = transition_stage(
-                states,
-                s,
-                StageState::Skipped,
-                op_id,
-                now,
-                "skipped because an earlier stage did not complete",
-                events,
-            );
-        }
-    }
-}
-
-fn cancel_error(
-    state: &mut OperationState,
-    op_id: &str,
-    now: SystemTime,
-    events: Option<&mpsc::Sender<OperationEvent>>,
-) -> SupervisorError {
-    let _ = transition_op(
-        state,
-        OperationState::Cancelling,
-        op_id,
-        now,
-        "cancelled during preparation",
-        events,
-    );
-    let _ = transition_op(
-        state,
-        OperationState::Cancelled,
-        op_id,
-        now,
-        "cancelled",
-        events,
-    );
-    SupervisorError::Provider {
-        kind: ProviderErrorKind::Cancelled,
-        message: "operation cancelled during preparation".to_string(),
-    }
-}
-
-fn emit_event(
-    tx: Option<&mpsc::Sender<OperationEvent>>,
-    op_id: &str,
-    now: SystemTime,
-    stage_id: Option<usize>,
-    kind: OperationEventKind,
-) {
-    if let Some(sender) = tx {
-        let _ = sender.try_send(OperationEvent {
-            operation_id: op_id.to_string(),
-            timestamp: now,
-            stage_id,
-            kind,
-        });
     }
 }

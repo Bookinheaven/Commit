@@ -165,6 +165,12 @@ pub(crate) fn resolve_effective_preferences(
         .unwrap_or(hard.gpu_temp_stop_c)
         .min(hard.gpu_temp_stop_c);
     let gpu_temp_stop_c = match repo.gpu_temp_stop_c {
+        Some(rt) if !rt.is_finite() || rt <= 0.0 => {
+            warnings.push(format!(
+                "repo gpu_temp_stop_c ({rt}) ignored; must be a finite positive temperature"
+            ));
+            global_temp_stop
+        }
         Some(rt) if rt > global_temp_stop => {
             warnings.push(format!(
                 "repo gpu_temp_stop_c ({rt:.1}C) ignored; cannot weaken limit ({global_temp_stop:.1}C)"
@@ -329,9 +335,9 @@ pub fn assess_resource_pressure_for_model(
     for gpu in &rt.gpus {
         if let Some(avail_vram) = gpu.available_vram_bytes.value {
             any_observation = true;
-            if resident_target_vram_bytes > 0 {
-                // Separate target model residency from external GPU consumption while
-                // still guarding against genuinely exhausted VRAM for KV cache / inference.
+            if resident_target_vram_bytes > 0 && rt.gpus.len() == 1 {
+                // Separate target model residency from external GPU consumption on single-GPU
+                // hosts (Ollama /api/ps does not attribute residency per GPU on multi-GPU hosts).
                 let external_used_vram = gpu
                     .used_vram_bytes
                     .value
@@ -339,7 +345,7 @@ pub fn assess_resource_pressure_for_model(
                 let avail_excl_target = external_used_vram.and_then(|ext| {
                     gpu.used_vram_bytes
                         .value
-                        .map(|u| (u + avail_vram).saturating_sub(ext))
+                        .map(|u| u.saturating_add(avail_vram).saturating_sub(ext))
                 });
 
                 if avail_vram < RESIDENT_KV_CRITICAL_BYTES {
@@ -522,7 +528,12 @@ pub fn evaluate_preliminary_policy_for_model(
 /// Evaluate the provider-neutral final execution policy using model context metadata,
 /// compiled context cost, hardware capability, and live resource pressure.
 pub fn evaluate_final_policy(input: &FinalPolicyInput<'_>) -> FinalExecutionPolicy {
-    let prelim = evaluate_preliminary_policy(input.inputs, input.assessment, input.now);
+    let prelim = evaluate_preliminary_policy_for_model(
+        input.inputs,
+        input.assessment,
+        Some(&input.model_requirements.model_id),
+        input.now,
+    );
     let mut warnings = prelim.warnings.clone();
     let mut reasons = prelim.reasons.clone();
 
@@ -532,7 +543,13 @@ pub fn evaluate_final_policy(input: &FinalPolicyInput<'_>) -> FinalExecutionPoli
         .or(input.model_requirements.configured_context_length)
         .or(input.model_requirements.architecture_context_length);
 
-    let raw_ceiling = match model_ctx {
+    let max_output_tokens = prelim.reserved_output_tokens;
+    let safety_margin_tokens = prelim.safety_margin_tokens;
+
+    // `prelim.max_estimated_input_tokens` is ALREADY the input token budget.
+    // Subtract output + safety reservations from the model's total context window FIRST,
+    // then cap by the policy's input budget (never double-subtract reservations).
+    let (raw_ceiling, net_input_signed) = match model_ctx {
         Some(ctx) => {
             let source = if input.model_requirements.runtime_context_length.is_some() {
                 "runtime_context_length"
@@ -541,26 +558,27 @@ pub fn evaluate_final_policy(input: &FinalPolicyInput<'_>) -> FinalExecutionPoli
             } else {
                 "architecture_context_length"
             };
-            let capped = ctx.min(prelim.max_estimated_input_tokens);
+            let model_net =
+                i128::from(ctx) - i128::from(max_output_tokens) - i128::from(safety_margin_tokens);
+            let policy_cap = i128::from(prelim.max_estimated_input_tokens);
+            let capped = model_net.min(policy_cap);
             reasons.push(format!(
-                "model context ceiling derived from {source}={ctx}, capped by policy={}",
+                "model context ceiling derived from {source}={ctx} (net_input={model_net}), capped by policy_input={}",
                 prelim.max_estimated_input_tokens
             ));
-            capped
+            (ctx, capped)
         }
         None => {
             warnings.push(
                 "model context length unknown; applying conservative preliminary policy ceiling"
                     .to_string(),
             );
-            prelim.max_estimated_input_tokens
+            (
+                prelim.max_estimated_input_tokens,
+                i128::from(prelim.max_estimated_input_tokens),
+            )
         }
     };
-
-    let max_output_tokens = prelim.reserved_output_tokens;
-    let safety_margin_tokens = prelim.safety_margin_tokens;
-    let net_input_signed =
-        i128::from(raw_ceiling) - i128::from(max_output_tokens) - i128::from(safety_margin_tokens);
     let effective_input_context_budget = if net_input_signed <= 0 {
         0
     } else {

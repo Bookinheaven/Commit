@@ -314,18 +314,26 @@ pub struct SanitizedConfigView {
 
 impl EffectiveConfig {
     pub fn sanitized_view(&self) -> SanitizedConfigView {
-        let resolved_remote = self.policy_inputs.hard_limits.allow_remote_endpoint
+        let global_remote = self.policy_inputs.hard_limits.allow_remote_endpoint
             && self
                 .policy_inputs
                 .global_prefs
                 .allow_remote_endpoint
                 .unwrap_or(false);
-        let resolved_scan = self.policy_inputs.hard_limits.require_secret_scan
+        let resolved_remote = match self.policy_inputs.repo_prefs.allow_remote_endpoint {
+            Some(false) => false,
+            _ => global_remote,
+        };
+        let global_scan = self.policy_inputs.hard_limits.require_secret_scan
             || self
                 .policy_inputs
                 .global_prefs
                 .require_secret_scan
                 .unwrap_or(true);
+        let resolved_scan = match self.policy_inputs.repo_prefs.require_secret_scan {
+            Some(true) => true,
+            _ => global_scan,
+        };
         SanitizedConfigView {
             schema_version: self.schema_version,
             profile: self.profile,
@@ -493,7 +501,9 @@ pub fn save_global_config(
         return Err(ConfigError::AlreadyExists(display));
     }
 
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
             path: display.clone(),
             source,

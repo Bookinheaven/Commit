@@ -209,15 +209,29 @@ pub fn plan_route(
     }
 
     // 3. Multiple eligible candidates: compare objective eligibility + context tiers first.
+    // When `prefer_loaded_tie_breaker` is disabled, do not let a `model_not_loaded`-only warning
+    // unconditionally demote an otherwise-identical unloaded model below a loaded one.
+    let selection_tier = |c: &ModelCapabilityAssessment| {
+        let eff_elig = if !prefs.prefer_loaded_tie_breaker
+            && c.eligibility == crate::routing::ModelEligibility::EligibleWithWarnings
+            && !c.loaded
+            && c.warnings.iter().all(|w| w.code == "model_not_loaded")
+        {
+            crate::routing::ModelEligibility::Eligible
+        } else {
+            c.eligibility
+        };
+        (eff_elig, c.context_compatibility)
+    };
     let best_tier = selectable
         .iter()
-        .map(|c| (c.eligibility, c.context_compatibility))
+        .map(|c| selection_tier(c))
         .min()
         .expect("non-empty selectable");
     let top_equivalent: Vec<&ModelCapabilityAssessment> = selectable
         .iter()
         .copied()
-        .filter(|c| (c.eligibility, c.context_compatibility) == best_tier)
+        .filter(|c| selection_tier(c) == best_tier)
         .collect();
 
     if top_equivalent.len() == 1 {

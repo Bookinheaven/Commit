@@ -8,7 +8,7 @@ use crate::context::ContextCost;
 use crate::environment::{EnvironmentAssessment, InstalledModelSummary};
 use crate::policy::{
     EffectivePolicyInputs, ExecutionDisposition, FinalPolicyInput, ModelExecutionRequirements,
-    evaluate_final_policy, evaluate_preliminary_policy,
+    evaluate_final_policy,
 };
 use crate::provider::LoadedModel;
 use crate::routing::model::{
@@ -80,7 +80,12 @@ pub fn evaluate_model_capability(
     let mut insufficient_info = false;
     let mut has_warnings = false;
 
-    let prelim = evaluate_preliminary_policy(policy_inputs, assessment, now);
+    let prelim = crate::policy::evaluate_preliminary_policy_for_model(
+        policy_inputs,
+        assessment,
+        Some(&installed.name),
+        now,
+    );
     let runtime_ctx = loaded.and_then(|l| l.runtime_context_length);
 
     let cap_report = build_capability_report(installed);

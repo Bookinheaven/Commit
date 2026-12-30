@@ -44,6 +44,37 @@ pub struct CheckpointStagePlan {
     pub depends_on_stages: Vec<usize>,
 }
 
+/// Optional cumulative execution metadata stored in v1 checkpoints (backward-compatible).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointExecutionMetadata {
+    #[serde(default)]
+    pub cumulative_input_tokens: u64,
+    #[serde(default)]
+    pub cumulative_output_tokens: u64,
+    #[serde(default)]
+    pub cumulative_requests_executed: usize,
+    #[serde(default)]
+    pub cumulative_elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy_label: Option<String>,
+    #[serde(default)]
+    pub batch_count: usize,
+    #[serde(default)]
+    pub completed_batches: usize,
+    #[serde(default)]
+    pub planned_partitions: usize,
+    #[serde(default)]
+    pub analyzed_partitions: usize,
+    #[serde(default)]
+    pub failed_partitions: usize,
+    #[serde(default)]
+    pub is_temporary_pause: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interruption_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interruption_reason: Option<String>,
+}
+
 /// Minimal recoverable checkpoint payload (no raw diffs, prompts, or repo path).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointRecord {
@@ -62,6 +93,9 @@ pub struct CheckpointRecord {
     pub created_at_epoch_ms: u64,
     pub updated_at_epoch_ms: u64,
     pub status: CheckpointStatus,
+    /// Backward-compatible execution metadata (defaults cleanly when loading legacy v1 files).
+    #[serde(default)]
+    pub execution_metadata: CheckpointExecutionMetadata,
 }
 
 impl CheckpointRecord {

@@ -149,6 +149,7 @@ fn make_record(
         created_at_epoch_ms: ts,
         updated_at_epoch_ms: ts,
         status,
+        execution_metadata: Default::default(),
     }
 }
 
