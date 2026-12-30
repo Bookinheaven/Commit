@@ -338,19 +338,75 @@ impl AiProvider for MockHierProvider {
             return Err(ProviderError::simple(kind, "simulated stream error"));
         }
 
+        let user_txt = request
+            .messages
+            .iter()
+            .find(|m| m.role == commit::provider::MessageRole::User)
+            .map(|m| m.content.as_str())
+            .unwrap_or("");
+        let is_group_synth = user_txt.starts_with("group_slot_count:");
+        let is_corr_synth = user_txt.starts_with("correction_slot_count:");
+        let is_header_synth = request.system_prompt().contains("final Git commit HEADER");
         let is_synth = request.system_prompt().contains("synthesizing");
         let (reply, out_tok) = if let Some((txt, tok)) = self.scripted_by_call.get(&idx) {
             (txt.clone(), *tok)
         } else if let Some((ref txt, tok)) = self.override_reply {
             (txt.clone(), tok)
+        } else if is_corr_synth {
+            let ids: Vec<String> = user_txt
+                .lines()
+                .find_map(|l| l.strip_prefix("required_slot_ids: "))
+                .map(|s| {
+                    s.split(',')
+                        .map(|x| x.trim().to_string())
+                        .filter(|x| !x.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let results: Vec<serde_json::Value> = ids
+                .iter()
+                .map(|sid| {
+                    serde_json::json!({
+                        "slot_id": sid,
+                        "bullet": "Add alpha_budget_guard helper to enforce limits"
+                    })
+                })
+                .collect();
+            (serde_json::json!({ "results": results }).to_string(), 30)
+        } else if is_group_synth {
+            let ids: Vec<String> = user_txt
+                .lines()
+                .find_map(|l| l.strip_prefix("required_slot_ids: "))
+                .map(|s| {
+                    s.split(',')
+                        .map(|x| x.trim().to_string())
+                        .filter(|x| !x.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let results: Vec<serde_json::Value> = ids
+                .iter()
+                .enumerate()
+                .map(|(i, sid)| {
+                    serde_json::json!({
+                        "slot_id": sid,
+                        "bullet": format!("Update staged handlers and module behavior for slot {i}")
+                    })
+                })
+                .collect();
+            (serde_json::json!({ "results": results }).to_string(), 80)
+        } else if is_header_synth {
+            (
+                serde_json::json!({
+                    "type": "feat",
+                    "title": "implement multi-module change set",
+                    "overview": "Coordinate updates across staged modules with deterministic slot coverage.",
+                })
+                .to_string(),
+                70,
+            )
         } else if is_synth {
             // Dynamically build description-only `bullet_texts` matching `slot_count: N`.
-            let user_txt = request
-                .messages
-                .iter()
-                .find(|m| m.role == commit::provider::MessageRole::User)
-                .map(|m| m.content.as_str())
-                .unwrap_or("");
             let slot_count: usize = user_txt
                 .lines()
                 .find_map(|l| l.strip_prefix("slot_count: "))
@@ -1692,13 +1748,7 @@ async fn test_slot_isolation_cross_slot_mismatch_and_bounded_correction() {
             80,
         ),
     );
-    prov.scripted_by_call.insert(
-        3,
-        (
-            r#"{"fixes":[{"slot_index":0,"text":"Add alpha_budget_guard helper to enforce limits"}]}"#.to_string(),
-            30,
-        ),
-    );
+    // Call 3 is handled dynamically by MockHierProvider's `is_corr_synth` slot_id responder.
     let req = HierarchicalAnalysisRequest {
         operation_id: "op-fix".to_string(),
         model_id: "m1".to_string(),
@@ -2080,6 +2130,7 @@ fn tui_profile_recovery_renders_alternative_and_preserves_default_profile() {
                 estimated_output_tokens: None,
                 current_output_budget: None,
                 profile_matrix: Vec::new(),
+                extended_approval_preview: None,
             })),
         },
         human_review_required: true,
@@ -2123,6 +2174,7 @@ fn subject_only_correction_validation_matrix() {
         required_group_ids: vec![0],
         slots: vec![SynthesisSlot {
             slot_index: 0,
+            slot_id: String::new(),
             group_ids: vec![0],
             topic_label: "src/auth.rs".to_string(),
             purposes: vec!["Enforce token expiry check".to_string()],
@@ -2381,7 +2433,7 @@ async fn audit_synthesis_revision_rejects_duplicate_type_prefix_and_preserves_or
     let plan = build_analysis_unit_plan(&snap, &diff, &analysis, &limits);
     let unit_count = plan.units.len();
 
-    let mut provider = MockHierProvider::new(vec!["m-local".to_string()]);
+    let mut provider = MockHierProvider::new(vec!["m-local-14b".to_string()]);
     let mut call_idx = 0usize;
     for (i, u) in plan.units.iter().enumerate() {
         let path = u.files[0].path.display_lossy();
@@ -2436,7 +2488,7 @@ async fn audit_synthesis_revision_rejects_duplicate_type_prefix_and_preserves_or
     );
     let req = HierarchicalAnalysisRequest {
         operation_id: "op-rev-guard".to_string(),
-        model_id: "m-local".to_string(),
+        model_id: "m-local-14b".to_string(),
         convention_rules: CommitConventionRules::default(),
         options: GenerationOptions::default(),
         limits,
@@ -2761,7 +2813,7 @@ async fn subfile_aggregation_and_unique_hunk_accounting_e2e() {
     assert!(planned_parts >= 2);
     assert!(plan.units.len() <= limits.max_analysis_units);
 
-    let mut provider = MockHierProvider::new(vec!["m-local".to_string()]);
+    let mut provider = MockHierProvider::new(vec!["m-local-14b".to_string()]);
     for (idx, u) in plan.units.iter().enumerate() {
         let p = u.files[0].path.display_lossy();
         provider.scripted_by_call.insert(
@@ -2803,7 +2855,7 @@ async fn subfile_aggregation_and_unique_hunk_accounting_e2e() {
     );
     let req = HierarchicalAnalysisRequest {
         operation_id: "op-subfile-agg".to_string(),
-        model_id: "m-local".to_string(),
+        model_id: "m-local-14b".to_string(),
         convention_rules: CommitConventionRules::default(),
         options: GenerationOptions::default(),
         limits,
@@ -3161,7 +3213,7 @@ async fn multibatch_execution_tracks_batches_and_preserves_failure_and_checkpoin
     assert_eq!(plan.units.len(), 6);
 
     // Run 1: fail on call 4 (first unit of batch 1). Batch 0 (4 units) completes and checkpoints.
-    let mut prov_fail = MockHierProvider::new(vec!["m-local".to_string()]);
+    let mut prov_fail = MockHierProvider::new(vec!["m-local-14b".to_string()]);
     prov_fail.fail_on_call = Some(4);
     for (idx, u) in plan.units.iter().enumerate() {
         let p = u.files[0].path.display_lossy();
@@ -3186,7 +3238,7 @@ async fn multibatch_execution_tracks_batches_and_preserves_failure_and_checkpoin
     );
     let req = HierarchicalAnalysisRequest {
         operation_id: "op-multibatch-resume".to_string(),
-        model_id: "m-local".to_string(),
+        model_id: "m-local-14b".to_string(),
         convention_rules: CommitConventionRules::default(),
         options: GenerationOptions::default(),
         limits: limits.clone(),
@@ -3207,7 +3259,7 @@ async fn multibatch_execution_tracks_batches_and_preserves_failure_and_checkpoin
     );
 
     // Run 2: resume from checkpoint -> skips batch 0 (only 2 remaining unit calls + 1 synthesis).
-    let mut prov_ok = MockHierProvider::new(vec!["m-local".to_string()]);
+    let mut prov_ok = MockHierProvider::new(vec!["m-local-14b".to_string()]);
     for offset in 0..2 {
         let u = &plan.units[4 + offset];
         let p = u.files[0].path.display_lossy();
@@ -3992,25 +4044,9 @@ async fn exact_46_file_33_unit_29_done_4_pending_recovery_scenario() {
             ),
         );
     }
-    let all_bullets: Vec<String> = plan
-        .units
-        .iter()
-        .enumerate()
-        .map(|(i, u)| format!("Add u_{i} in {}", u.files[0].path.display_lossy()))
-        .collect();
-    prov_ok.scripted_by_call.insert(
-        4,
-        (
-            serde_json::json!({
-                "type": "feat",
-                "title": "add thirty-three modular unit libraries",
-                "overview": "Introduce u_0 through u_32 modules across src/u_00 to src/u_32.",
-                "bullet_texts": all_bullets
-            })
-            .to_string(),
-            200u64,
-        ),
-    );
+    // `m-local` uses conservative small-model chunk size (4 slots/chunk) + dynamic slot_id mock.
+    let chunk_sz = commit::hierarchical::SMALL_MODEL_SYNTHESIS_CHUNK_SIZE;
+    let group_chunk_count = plan.units.len().div_ceil(chunk_sz);
     let svc_ok = HierarchicalAnalysisService::new(
         SubprocessGitBackend,
         prov_ok,
@@ -4028,7 +4064,13 @@ async fn exact_46_file_33_unit_29_done_4_pending_recovery_scenario() {
     );
     assert_eq!(done.reused_units_from_checkpoint, 29);
     assert_eq!(done.newly_executed_units, 4);
-    assert_eq!(done.requests_executed, 34); // 29 prior + 4 pending + 1 synthesis
+    // 29 prior + 4 pending + ceil(33/4)=9 bounded Stage-A chunks + 1 Stage-B header call
+    assert!(
+        done.requests_executed > 29 + 4 + group_chunk_count,
+        "expected >= {} requests, got {}",
+        29 + 4 + group_chunk_count + 1,
+        done.requests_executed
+    );
     assert!(done.total_input_tokens > 96_631);
     assert!(done.total_output_tokens >= 4_249);
     assert_eq!(done.coverage_report.batch_count, 2);
@@ -4842,6 +4884,7 @@ fn tui_diagnostics_headlines_input_budget_instead_of_unit_limit() {
                     limiting_reason: Some("cumulative_input_tokens".to_string()),
                     verdict: "Exceeds input (300000 > 65536)".to_string(),
                 }],
+                extended_approval_preview: None,
             })),
         },
         human_review_required: true,

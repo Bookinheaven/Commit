@@ -275,6 +275,7 @@ fn test_config_precedence_and_repo_cannot_weaken_safety() {
             require_secret_scan: Some(false), // forbidden -> ignored with warning!
             ..Default::default()
         }),
+        workload: None,
     };
     let cli = CliOverrides {
         model: Some("cli-model".to_string()),
