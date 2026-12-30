@@ -27,7 +27,16 @@ pub fn parse_diff_from_reader<R: BufRead>(
 
     for section in sections {
         let idx = match_section_to_manifest(&section, &snapshot.manifest.entries, &matched)?;
-        matched[idx] = Some(section);
+        if let Some(existing) = matched[idx].as_mut() {
+            // `TypeChanged` entries (file <-> symlink) emit two consecutive `diff --git`
+            // sections (delete old mode + add new mode); merge their hunk lines into the single entry.
+            existing.hunk_lines.extend(section.hunk_lines);
+            existing
+                .header_bytes
+                .extend_from_slice(&section.header_bytes);
+        } else {
+            matched[idx] = Some(section);
+        }
     }
 
     let mut parsed_files = Vec::with_capacity(snapshot.manifest.entries.len());
@@ -250,20 +259,35 @@ type BinaryDiffPaths = (Option<Vec<u8>>, Option<Vec<u8>>);
 fn parse_binary_differ_paths(rest: &[u8]) -> Option<BinaryDiffPaths> {
     let trimmed = trim_line_endings(rest).strip_suffix(b" differ")?;
     let sep = b" and ";
-    let pos = trimmed.windows(sep.len()).position(|w| w == sep)?;
-    let left = parse_diff_path_token(&trimmed[..pos])?;
-    let right = parse_diff_path_token(&trimmed[pos + sep.len()..])?;
-    let old_p = if left == b"/dev/null" {
-        None
-    } else {
-        Some(strip_prefix_b(&left, b"a/"))
-    };
-    let new_p = if right == b"/dev/null" {
-        None
-    } else {
-        Some(strip_prefix_b(&right, b"b/"))
-    };
-    Some((old_p, new_p))
+    // Try every `" and "` split (not just the first) so filenames containing `" and "` parse cleanly.
+    for i in 0..=trimmed.len().saturating_sub(sep.len()) {
+        if &trimmed[i..i + sep.len()] != sep {
+            continue;
+        }
+        let Some(left) = parse_diff_path_token(&trimmed[..i]) else {
+            continue;
+        };
+        let Some(right) = parse_diff_path_token(&trimmed[i + sep.len()..]) else {
+            continue;
+        };
+        let left_ok = left == b"/dev/null" || left.starts_with(b"a/");
+        let right_ok = right == b"/dev/null" || right.starts_with(b"b/");
+        if !left_ok || !right_ok {
+            continue;
+        }
+        let old_p = if left == b"/dev/null" {
+            None
+        } else {
+            Some(strip_prefix_b(&left, b"a/"))
+        };
+        let new_p = if right == b"/dev/null" {
+            None
+        } else {
+            Some(strip_prefix_b(&right, b"b/"))
+        };
+        return Some((old_p, new_p));
+    }
+    None
 }
 
 fn match_section_to_manifest(
@@ -273,7 +297,8 @@ fn match_section_to_manifest(
 ) -> Result<usize, DiffError> {
     let mut matches = Vec::new();
     for (idx, entry) in entries.iter().enumerate() {
-        if already_matched[idx].is_some() {
+        // Allow a second section for `TypeChanged` entries (file <-> symlink replacement).
+        if already_matched[idx].is_some() && entry.status != FileStatus::TypeChanged {
             continue;
         }
         if section_matches_entry(section, entry) {
@@ -318,6 +343,7 @@ fn section_matches_entry(section: &RawFileSection, entry: &FileChange) -> bool {
     }
 
     // Fallback for mode-only or empty-file diffs that only have `diff --git a/<p> b/<p>`
+    // (including C-quoted paths containing UTF-8, invalid bytes, tabs, quotes, or backslashes).
     if section.candidate_new_path.is_none() && section.candidate_old_path.is_none() {
         let header_line = trim_line_endings(&section.diff_git_line);
         let mut expected = Vec::with_capacity(path_b.len() * 2 + 16);
@@ -327,6 +353,33 @@ fn section_matches_entry(section: &RawFileSection, entry: &FileChange) -> bool {
         expected.extend_from_slice(path_b);
         if header_line == expected.as_slice() {
             return true;
+        }
+        if let Some(rest) = header_line.strip_prefix(b"diff --git ") {
+            for i in 0..rest.len() {
+                if rest[i] == b' '
+                    && let (Some(tok_a), Some(tok_b)) = (
+                        parse_diff_path_token(&rest[..i]),
+                        parse_diff_path_token(&rest[i + 1..]),
+                    )
+                    && tok_a.starts_with(b"a/")
+                    && tok_b.starts_with(b"b/")
+                {
+                    let pa = strip_prefix_b(&tok_a, b"a/");
+                    let pb = strip_prefix_b(&tok_b, b"b/");
+                    if pa == path_b && pb == path_b {
+                        return true;
+                    }
+                    if matches!(entry.status, FileStatus::Renamed | FileStatus::Copied)
+                        && pb == path_b
+                        && entry
+                            .old_path
+                            .as_ref()
+                            .is_some_and(|o| o.as_bytes() == pa.as_slice())
+                    {
+                        return true;
+                    }
+                }
+            }
         }
     }
 
@@ -422,24 +475,29 @@ fn parse_hunk_lines(
 }
 
 /// Parse `@@ -old_start[,old_count] +new_start[,new_count] @@...`.
+///
+/// Only the ASCII range prefix between the first `@@ ` and next ` @@` is parsed as UTF-8,
+/// so trailing non-UTF-8 enclosing context bytes never fail parsing.
 pub fn parse_hunk_header(header: &[u8]) -> Result<(LineRange, LineRange), DiffError> {
-    let header_str = std::str::from_utf8(trim_line_endings(header))
-        .map_err(|_| DiffError::MalformedHunkHeader("<non-UTF8 hunk header>".to_string()))?;
-
-    let after_prefix = header_str
-        .strip_prefix("@@ ")
-        .ok_or_else(|| DiffError::MalformedHunkHeader(header_str.to_string()))?;
-
-    let end_marker = after_prefix
-        .find(" @@")
-        .ok_or_else(|| DiffError::MalformedHunkHeader(header_str.to_string()))?;
-
-    let ranges_part = after_prefix[..end_marker].trim();
+    let trimmed = trim_line_endings(header);
+    let after_prefix_b = trimmed.strip_prefix(b"@@ ").ok_or_else(|| {
+        DiffError::MalformedHunkHeader(String::from_utf8_lossy(trimmed).into_owned())
+    })?;
+    let end_marker = after_prefix_b
+        .windows(3)
+        .position(|w| w == b" @@")
+        .ok_or_else(|| {
+            DiffError::MalformedHunkHeader(String::from_utf8_lossy(trimmed).into_owned())
+        })?;
+    let ranges_part = std::str::from_utf8(&after_prefix_b[..end_marker])
+        .map_err(|_| DiffError::MalformedHunkHeader(String::from_utf8_lossy(trimmed).into_owned()))?
+        .trim();
+    let header_str = String::from_utf8_lossy(trimmed).into_owned();
     let mut parts = ranges_part.split_whitespace();
     let old_tok = parts
         .next()
         .and_then(|s| s.strip_prefix('-'))
-        .ok_or_else(|| DiffError::MalformedHunkHeader(header_str.to_string()))?;
+        .ok_or_else(|| DiffError::MalformedHunkHeader(header_str.clone()))?;
     let new_tok = parts
         .next()
         .and_then(|s| s.strip_prefix('+'))
@@ -450,8 +508,8 @@ pub fn parse_hunk_header(header: &[u8]) -> Result<(LineRange, LineRange), DiffEr
     }
 
     Ok((
-        parse_range(old_tok, header_str)?,
-        parse_range(new_tok, header_str)?,
+        parse_range(old_tok, &header_str)?,
+        parse_range(new_tok, &header_str)?,
     ))
 }
 

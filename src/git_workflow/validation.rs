@@ -52,7 +52,84 @@ pub fn validate_approval_for_plan(
     Ok(())
 }
 
-/// Redact URLs with embedded credentials and common secret query parameters from Git diagnostics.
+const SENSITIVE_QUERY_KEYS: &[&str] = &[
+    "token",
+    "access_token",
+    "auth_token",
+    "private_token",
+    "refresh_token",
+    "id_token",
+    "api_key",
+    "apikey",
+    "key",
+    "secret",
+    "client_secret",
+    "password",
+    "passwd",
+    "auth",
+    "authorization",
+    "sig",
+    "signature",
+    "x-amz-signature",
+    "x-amz-security-token",
+    "x-amz-credential",
+    "sas",
+];
+
+fn redact_url_query_secrets(url: &str) -> String {
+    let Some(q_idx) = url.find('?') else {
+        return url.to_string();
+    };
+    let (base, rest) = url.split_at(q_idx + 1);
+    let (query, frag) = match rest.find('#') {
+        Some(fi) => (&rest[..fi], &rest[fi..]),
+        None => (rest, ""),
+    };
+    let mut out = String::with_capacity(url.len());
+    out.push_str(base);
+    for (i, part) in query.split('&').enumerate() {
+        if i > 0 {
+            out.push('&');
+        }
+        if let Some((k, _v)) = part.split_once('=') {
+            let kl = k.to_ascii_lowercase();
+            if SENSITIVE_QUERY_KEYS.contains(&kl.as_str()) {
+                out.push_str(k);
+                out.push_str("=***");
+                continue;
+            }
+        }
+        out.push_str(part);
+    }
+    out.push_str(frag);
+    out
+}
+
+fn redact_bearer_tokens(line: &str) -> String {
+    let lower = line.to_ascii_lowercase();
+    let mut out = String::with_capacity(line.len());
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("bearer ") {
+        let idx = pos + rel;
+        let after = idx + "bearer ".len();
+        out.push_str(&line[pos..after]);
+        let tok_end = line[after..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ',' | ';'))
+            .map(|e| after + e)
+            .unwrap_or(line.len());
+        if tok_end > after {
+            out.push_str("***");
+            pos = tok_end;
+        } else {
+            pos = after;
+        }
+    }
+    out.push_str(&line[pos..]);
+    out
+}
+
+/// Redact URLs with embedded credentials, sensitive query parameters, and Bearer tokens
+/// from Git diagnostics without corrupting ordinary paths or commit messages.
 pub fn sanitize_git_output(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for line in raw.lines() {
@@ -68,16 +145,24 @@ pub fn sanitize_git_output(raw: &str) -> String {
                     .unwrap_or(tail.len());
                 let authority_and_rest = &tail[..end_delim];
                 let slash_pos = authority_and_rest.find('/').unwrap_or(end_delim);
-                if let Some(at_pos) = authority_and_rest[..slash_pos].rfind('@') {
-                    let before = &cleaned[..after_scheme];
-                    let after = &cleaned[after_scheme + at_pos + 1..];
-                    cleaned = format!("{before}***@{after}");
-                    search_from = after_scheme + 4; // advance past "***@"
-                    continue;
-                }
-                search_from = after_scheme + end_delim;
+                let url_end = after_scheme + end_delim;
+                let full_url = &cleaned[start..url_end];
+                let query_redacted = redact_url_query_secrets(full_url);
+                let (before_url, after_url) =
+                    (cleaned[..start].to_string(), cleaned[url_end..].to_string());
+                let final_url = if let Some(at_pos) = authority_and_rest[..slash_pos].rfind('@') {
+                    let after_at_in_orig = scheme.len() + at_pos + 1;
+                    // Re-apply query redaction on the portion after '@'.
+                    let tail_after_at = redact_url_query_secrets(&full_url[after_at_in_orig..]);
+                    format!("{scheme}***@{tail_after_at}")
+                } else {
+                    query_redacted
+                };
+                cleaned = format!("{before_url}{final_url}{after_url}");
+                search_from = start + final_url.len();
             }
         }
+        cleaned = redact_bearer_tokens(&cleaned);
         out.push_str(&cleaned);
         out.push('\n');
     }

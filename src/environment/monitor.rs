@@ -136,31 +136,43 @@ pub async fn collect_ollama_environment<P: AiProvider>(
     }
 
     let mut installed_models = Vec::new();
-    if let Ok(models) = provider.list_models(cancel).await {
-        for m in models {
-            let info = provider.inspect_model(&m.name, cancel).await.ok();
-            installed_models.push(InstalledModelSummary {
-                name: m.name,
-                digest: m
-                    .digest
-                    .or_else(|| info.as_ref().and_then(|i| i.digest.clone())),
-                size_bytes: m.size_bytes,
-                parameter_size: m
-                    .parameter_size
-                    .or_else(|| info.as_ref().and_then(|i| i.parameter_size.clone())),
-                quantization_level: m
-                    .quantization_level
-                    .or_else(|| info.as_ref().and_then(|i| i.quantization_level.clone())),
-                family: m
-                    .family
-                    .or_else(|| info.as_ref().and_then(|i| i.family.clone())),
-                capabilities: info.as_ref().map(|i| i.capabilities.clone()),
-                thinking_controls: info.as_ref().and_then(|i| i.thinking_controls.clone()),
-                architecture_context_length: info
-                    .as_ref()
-                    .and_then(|i| i.architecture_context_length),
-                configured_context_length: info.as_ref().and_then(|i| i.configured_context_length),
-            });
+    let mut final_status = ObservationStatus::Available;
+    match provider.list_models(cancel).await {
+        Ok(models) => {
+            for m in models {
+                if cancel.is_cancelled() {
+                    final_status = ObservationStatus::Error("cancelled".to_string());
+                    break;
+                }
+                let info = provider.inspect_model(&m.name, cancel).await.ok();
+                installed_models.push(InstalledModelSummary {
+                    name: m.name,
+                    digest: m
+                        .digest
+                        .or_else(|| info.as_ref().and_then(|i| i.digest.clone())),
+                    size_bytes: m.size_bytes,
+                    parameter_size: m
+                        .parameter_size
+                        .or_else(|| info.as_ref().and_then(|i| i.parameter_size.clone())),
+                    quantization_level: m
+                        .quantization_level
+                        .or_else(|| info.as_ref().and_then(|i| i.quantization_level.clone())),
+                    family: m
+                        .family
+                        .or_else(|| info.as_ref().and_then(|i| i.family.clone())),
+                    capabilities: info.as_ref().map(|i| i.capabilities.clone()),
+                    thinking_controls: info.as_ref().and_then(|i| i.thinking_controls.clone()),
+                    architecture_context_length: info
+                        .as_ref()
+                        .and_then(|i| i.architecture_context_length),
+                    configured_context_length: info
+                        .as_ref()
+                        .and_then(|i| i.configured_context_length),
+                });
+            }
+        }
+        Err(err) => {
+            final_status = ObservationStatus::Error(sanitize_text(&err.message));
         }
     }
 
@@ -175,7 +187,7 @@ pub async fn collect_ollama_environment<P: AiProvider>(
     OllamaEnvironment {
         available: true,
         version: health.version,
-        status: ObservationStatus::Available,
+        status: final_status,
         installed_models,
         loaded_models,
         loaded_status,

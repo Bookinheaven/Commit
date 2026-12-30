@@ -224,11 +224,16 @@ pub fn sanitize_text(input: &str) -> String {
         }
     }
 
-    for marker in ["Bearer ", "bearer ", "Authorization:", "authorization:"] {
-        if let Some(pos) = out.find(marker) {
-            out.truncate(pos);
-            out.push_str("[redacted-auth]");
+    let lower = out.to_ascii_lowercase();
+    let mut cut_at: Option<usize> = None;
+    for marker in ["bearer ", "authorization:"] {
+        if let Some(pos) = lower.find(marker) {
+            cut_at = Some(cut_at.map_or(pos, |cur| cur.min(pos)));
         }
+    }
+    if let Some(pos) = cut_at {
+        out.truncate(pos);
+        out.push_str("[redacted-auth]");
     }
 
     out

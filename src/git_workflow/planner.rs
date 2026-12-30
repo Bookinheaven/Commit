@@ -258,8 +258,24 @@ pub fn plan_commit(cwd: &Path, req: CommitRequest) -> Result<GitOperationPlan, G
     }
     verify_author_identity(&fp.repo_root)?;
 
-    let staged_z = run_git_checked(&["diff", "--cached", "--name-only", "-z"], &fp.repo_root)
-        .map_err(map_git_err)?;
+    let staged_z = run_git_checked(
+        &[
+            "diff",
+            "--cached",
+            "--no-relative",
+            "--ignore-submodules=dirty",
+            "--name-only",
+            "-z",
+        ],
+        &fp.repo_root,
+    )
+    .map_err(map_git_err)?;
+    let fp_after = compute_state_fingerprint(&fp.repo_root)?;
+    if fp_after.index_fingerprint != fp.index_fingerprint {
+        return Err(GitOperationError::SnapshotChanged(
+            "staged index changed while building commit plan".to_string(),
+        ));
+    }
     let staged_paths: Vec<String> = staged_z
         .split(|&b| b == 0)
         .filter(|s| !s.is_empty())
@@ -376,6 +392,13 @@ pub fn preflight_merge(
     source_branch: &str,
 ) -> Result<MergePreflightResult, GitOperationError> {
     let fp = compute_state_fingerprint(cwd)?;
+    preflight_merge_with_fingerprint(&fp, source_branch)
+}
+
+fn preflight_merge_with_fingerprint(
+    fp: &RepositoryStateFingerprint,
+    source_branch: &str,
+) -> Result<MergePreflightResult, GitOperationError> {
     if let Some(op) = fp.unfinished_operation {
         return Err(GitOperationError::UnfinishedOperation(
             op.as_label().to_string(),
@@ -448,7 +471,7 @@ pub fn plan_merge(cwd: &Path, req: MergeRequest) -> Result<GitOperationPlan, Git
         return Err(GitOperationError::DirtyWorkingTree);
     }
 
-    let preflight = preflight_merge(&fp.repo_root, &req.source_branch)?;
+    let preflight = preflight_merge_with_fingerprint(&fp, &req.source_branch)?;
     if !preflight.clean {
         return Err(GitOperationError::MergeConflicts {
             paths: preflight.conflict_paths,
@@ -677,10 +700,10 @@ fn inspect_remote_ref(
 
     // Fall back to local remote-tracking ref (without storing or exposing credentials).
     let err_txt = sanitize_git_output(&String::from_utf8_lossy(&ls.stderr));
-    if err_txt.to_ascii_lowercase().contains("authentication")
-        || err_txt
-            .to_ascii_lowercase()
-            .contains("could not read username")
+    let err_low = err_txt.to_ascii_lowercase();
+    if err_low.contains("authentication")
+        || err_low.contains("could not read username")
+        || err_low.contains("permission denied")
     {
         return Err(GitOperationError::AuthenticationFailed(err_txt));
     }

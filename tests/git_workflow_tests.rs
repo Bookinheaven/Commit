@@ -1225,3 +1225,27 @@ fn tui_keybindings_and_git_workflow_screens_render_cleanly() {
     assert!(res_text.contains("Git Operation Result"));
     assert!(res_text.contains("created commit"));
 }
+
+#[test]
+fn sanitize_git_output_redacts_query_string_and_bearer_secrets() {
+    use commit::git_workflow::sanitize_git_output;
+
+    let raw = concat!(
+        "fatal: unable to access 'https://user:ghp_secret@example.com/org/repo.git?ACCESS_TOKEN=tok123&ref=main#h': 403\n",
+        "warning: proxy https://api.example.com/hook?api_key=k999&page=2&Sig=s888 failed\n",
+        "error: header Authorization: Bearer sk_live_abc123 rejected\n",
+        "note: src/auth/token_store.rs updated with token validator",
+    );
+    let cleaned = sanitize_git_output(raw);
+
+    assert!(!cleaned.contains("ghp_secret"));
+    assert!(!cleaned.contains("tok123"));
+    assert!(!cleaned.contains("k999"));
+    assert!(!cleaned.contains("s888"));
+    assert!(!cleaned.contains("sk_live_abc123"));
+    assert!(cleaned.contains("https://***@example.com/org/repo.git?ACCESS_TOKEN=***&ref=main#h"));
+    assert!(cleaned.contains("api_key=***&page=2&Sig=***"));
+    assert!(cleaned.contains("Bearer ***"));
+    // Ordinary paths and commit prose must not be corrupted.
+    assert!(cleaned.contains("note: src/auth/token_store.rs updated with token validator"));
+}

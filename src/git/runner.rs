@@ -6,13 +6,15 @@ use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-/// Execute `git` with explicit argument slices and `GIT_TERMINAL_PROMPT=0`.
+/// Execute `git` with explicit argument slices, `GIT_TERMINAL_PROMPT=0`, `LC_ALL=C`, and `GIT_PAGER=cat`.
 pub fn run_git_raw(args: &[&str], cwd: &Path) -> Result<Output, GitError> {
     let command_desc = format!("git {}", args.join(" "));
     let output = Command::new("git")
         .args(args)
         .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .env("GIT_PAGER", "cat")
         .output()
         .map_err(|source| GitError::SpawnFailed {
             command: command_desc.clone(),
@@ -50,6 +52,8 @@ pub fn run_git_to_diff_storage(
         .args(args)
         .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .env("GIT_PAGER", "cat")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -63,14 +67,21 @@ pub fn run_git_to_diff_storage(
         status: None,
         stderr: "missing piped stdout from git".to_string(),
     })?;
-    let mut stderr = child.stderr.take();
+    let stderr = child.stderr.take();
 
-    let storage_res = DiffStorage::from_reader(stdout, spool_threshold_bytes);
-
-    let mut stderr_buf = Vec::new();
-    if let Some(ref mut err_pipe) = stderr {
-        let _ = err_pipe.take(64 * 1024).read_to_end(&mut stderr_buf);
-    }
+    // Drain stderr concurrently so large diagnostics can never deadlock stdout pipe reading.
+    let (storage_res, stderr_buf) = std::thread::scope(|s| {
+        let err_handle = s.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(err_pipe) = stderr {
+                let _ = err_pipe.take(64 * 1024).read_to_end(&mut buf);
+            }
+            buf
+        });
+        let st = DiffStorage::from_reader(stdout, spool_threshold_bytes);
+        let eb = err_handle.join().unwrap_or_default();
+        (st, eb)
+    });
 
     let status = child.wait().map_err(|source| GitError::SpawnFailed {
         command: command_desc.clone(),

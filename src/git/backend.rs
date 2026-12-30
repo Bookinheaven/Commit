@@ -133,8 +133,28 @@ impl GitBackend for SubprocessGitBackend {
         }
         let fp_before = self.compute_fingerprint_with_index(&index_before, &head_state);
 
-        let raw_z = run_git_checked(&["diff", "--cached", "--raw", "-z"], &repo_root)?;
-        let numstat_z = run_git_checked(&["diff", "--cached", "--numstat", "-z"], &repo_root)?;
+        let raw_z = run_git_checked(
+            &[
+                "diff",
+                "--cached",
+                "--no-relative",
+                "--ignore-submodules=dirty",
+                "--raw",
+                "-z",
+            ],
+            &repo_root,
+        )?;
+        let numstat_z = run_git_checked(
+            &[
+                "diff",
+                "--cached",
+                "--no-relative",
+                "--ignore-submodules=dirty",
+                "--numstat",
+                "-z",
+            ],
+            &repo_root,
+        )?;
         let manifest = parse_staged_manifest(&raw_z, &numstat_z)?;
 
         let staged_diff = if manifest.entries.is_empty() {
@@ -147,6 +167,11 @@ impl GitBackend for SubprocessGitBackend {
                     "--no-ext-diff",
                     "--no-textconv",
                     "--no-color",
+                    "--no-relative",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                    "--submodule=short",
+                    "--ignore-submodules=dirty",
                     "--unified=3",
                 ],
                 &repo_root,
@@ -181,6 +206,16 @@ impl GitBackend for SubprocessGitBackend {
     }
 
     fn read_blob(&self, repo_root: &Path, oid: &ObjectId) -> Result<Vec<u8>, GitError> {
+        const MAX_BLOB_BYTES: u64 = 4 * 1024 * 1024;
+        if let Ok(sz_out) = run_git_checked(&["cat-file", "-s", oid.as_str()], repo_root)
+            && let Ok(sz) = String::from_utf8_lossy(&sz_out).trim().parse::<u64>()
+            && sz > MAX_BLOB_BYTES
+        {
+            return Err(GitError::InvalidRepositoryState(format!(
+                "blob '{}' exceeds maximum in-memory read size ({sz} > {MAX_BLOB_BYTES} bytes)",
+                oid.as_str()
+            )));
+        }
         run_git_checked(&["cat-file", "blob", oid.as_str()], repo_root)
     }
 }

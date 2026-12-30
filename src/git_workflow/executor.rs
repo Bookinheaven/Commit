@@ -58,14 +58,21 @@ impl GitWorkflowService {
         let msg_path_str = msg_file.path().to_string_lossy().into_owned();
 
         // No `-a`, no `--amend`, no `--no-verify`.
-        let out =
-            run_git_raw(&["commit", "-F", &msg_path_str], &plan.repo_root).map_err(map_git_err)?;
+        // Use `--cleanup=verbatim` so legitimate `#` lines (e.g. markdown/issue refs) are not silently stripped.
+        let out = run_git_raw(
+            &["commit", "--cleanup=verbatim", "-F", &msg_path_str],
+            &plan.repo_root,
+        )
+        .map_err(map_git_err)?;
         drop(msg_file);
 
         if !out.status.success() {
             let err_txt = sanitize_git_output(&String::from_utf8_lossy(&out.stderr));
             let lower = err_txt.to_ascii_lowercase();
-            if lower.contains("hook") || (out.status.code() == Some(1) && !err_txt.is_empty()) {
+            if lower.contains("hook")
+                || lower.contains("pre-commit")
+                || lower.contains("commit-msg")
+            {
                 return Err(GitOperationError::HookFailed { detail: err_txt });
             }
             return Err(GitOperationError::CommandFailed {
@@ -164,7 +171,14 @@ impl GitWorkflowService {
         validate_approval_for_plan(plan, approval, &current)?;
 
         // Re-check remote destination tip right before pushing so stale approvals are caught.
-        let (remote_now, _) = inspect_remote_ref_public(&plan.repo_root, remote, dest_branch)?;
+        let (remote_now, ref_warnings) =
+            inspect_remote_ref_public(&plan.repo_root, remote, dest_branch)?;
+        if !ref_warnings.is_empty() && plan.remote_expected_oid.is_some() {
+            return Err(GitOperationError::SnapshotChanged(format!(
+                "could not freshly verify remote ref '{remote}/{dest_branch}' before push: {}",
+                ref_warnings.join("; ")
+            )));
+        }
         if remote_now != plan.remote_expected_oid {
             return Err(GitOperationError::SnapshotChanged(format!(
                 "remote ref '{remote}/{dest_branch}' changed after approval (expected {:?}, found {remote_now:?})",

@@ -350,3 +350,26 @@ fn test_snapshot_consistency_check_detects_index_change() {
     git(repo.path(), &["add", "a.txt"]);
     assert!(!backend.verify_snapshot_unchanged(&snap).unwrap());
 }
+
+#[test]
+fn audit_binary_path_with_and_and_non_utf8_hunk_header_parse_cleanly() {
+    // 1. Binary filename containing " and ".
+    let repo = TempRepo::new("bin_and");
+    init_repo(repo.path());
+    fs::write(repo.path().join("cats and dogs.bin"), b"\x00\x01\x02\xff").unwrap();
+    git(repo.path(), &["add", "cats and dogs.bin"]);
+    let backend = SubprocessGitBackend;
+    let snap = backend.capture_snapshot(repo.path()).unwrap();
+    let parsed = parse_snapshot_diff(&snap).unwrap();
+    assert_eq!(parsed.files.len(), 1);
+    assert_eq!(
+        parsed.files[0].provenance.evidence_kind,
+        DiffEvidenceKind::BinaryMetadata
+    );
+
+    // 2. Non-UTF-8 trailing enclosing context bytes in hunk header must parse cleanly.
+    let header = b"@@ -1,3 +1,4 @@ fn caf\xff()\n";
+    let (old_r, new_r) = commit::diff::parser::parse_hunk_header(header).unwrap();
+    assert_eq!((old_r.start, old_r.count), (1, 3));
+    assert_eq!((new_r.start, new_r.count), (1, 4));
+}
