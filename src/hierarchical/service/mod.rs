@@ -3757,6 +3757,12 @@ where
             validation.status = crate::generation::ValidationStatus::ValidWithWarnings;
         }
 
+        let provenance = if correction_applied {
+            crate::generation::CandidateProvenance::LlmRevised
+        } else {
+            crate::generation::CandidateProvenance::LlmGenerated
+        };
+        let quality_approved = validation.is_quality_approved();
         let candidate = CommitMessageCandidate {
             candidate_id: format!("{}-synth-0", req.operation_id),
             message,
@@ -3770,6 +3776,9 @@ where
             is_duplicate_of: None,
             parent_candidate_id: None,
             revision_feedback: None,
+            provenance,
+            quality_approved,
+            user_edited_text: None,
         };
 
         // Clean up checkpoint on complete success.

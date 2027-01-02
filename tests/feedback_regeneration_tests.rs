@@ -677,6 +677,13 @@ fn tui_feedback_multiline_editing_cancel_append_and_rendering() {
             is_duplicate_of: None,
             parent_candidate_id: parent.map(str::to_string),
             revision_feedback: fb.map(str::to_string),
+            provenance: if parent.is_some() {
+                commit::generation::CandidateProvenance::LlmRevised
+            } else {
+                commit::generation::CandidateProvenance::LlmGenerated
+            },
+            quality_approved: true,
+            user_edited_text: None,
             review_required: true,
         }
     };
@@ -816,4 +823,101 @@ fn tui_feedback_multiline_editing_cancel_append_and_rendering() {
     state.move_up();
     assert_eq!(state.candidate_cursor, 0);
     assert_eq!(state.selected_candidate().unwrap().candidate_id, "c1");
+}
+
+#[tokio::test]
+async fn internal_quality_revision_fixes_defective_llm_output_and_stays_bounded() {
+    use commit::generation::CandidateProvenance;
+
+    let repo = TempRepo::new();
+    let controls = ExecutionControls::new();
+    let now = fixed_time();
+
+    // Case 1: Defective LLM draft (`feat` + "new feature" -> subject_repeats_type)
+    // is revised internally with exact validator findings; only the single clean
+    // `LlmRevised` (`quality_approved = true`) candidate is returned.
+    let defective = valid_json_candidate(
+        "feat",
+        "auth",
+        "add new feature for token validation",
+        "Reject empty tokens and enforce minimum length.",
+        &["Raise ValueError on empty token in check"],
+    );
+    let improved = valid_json_candidate(
+        "fix",
+        "auth",
+        "reject empty and short tokens in check",
+        "Raise ValueError for empty tokens and enforce minimum length.",
+        &[
+            "Raise ValueError when token is empty in check",
+            "Require token length greater than 8 characters",
+        ],
+    );
+    let prov = RecordingMockProvider::new(vec![Ok(defective.clone()), Ok(improved)]);
+    let sup = build_supervisor(prov.clone());
+    let req = GenerationRequest {
+        operation_id: "op-qrev-ok".to_string(),
+        convention_rules: CommitConventionRules::default(),
+        options: GenerationOptions::default(),
+        task_requirements: TaskRequirements::for_purpose(TaskPurpose::PrimaryGenerator),
+    };
+    let res = generate_candidates(&sup, repo.path(), &req, &controls, None, now).await;
+    assert_eq!(res.final_state, OperationState::Completed);
+    assert_eq!(
+        res.candidates.len(),
+        1,
+        "only the winning candidate should be shown"
+    );
+    let win = &res.candidates[0];
+    assert_eq!(win.provenance, CandidateProvenance::LlmRevised);
+    assert!(win.quality_approved);
+    assert_eq!(win.validation.status, ValidationStatus::Valid);
+    assert!(
+        res.diagnostics
+            .notes
+            .iter()
+            .any(|n| n.contains("internal_quality_revision: attempted=true improved=true"))
+    );
+    let captured = prov.captured_requests.lock().unwrap().clone();
+    assert_eq!(
+        captured.len(),
+        2,
+        "must run at most 1 bounded internal revision"
+    );
+    let rev_user = captured[1]
+        .messages
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rev_user.contains("[subject_repeats_type]"),
+        "revision prompt must cite exact validator finding, got: {rev_user}"
+    );
+
+    // Case 2: Failed internal revision preserves the original candidate honestly (`quality_approved = false`)
+    // and never retries infinitely.
+    let prov_fail = RecordingMockProvider::new(vec![
+        Ok(defective),
+        Err(ProviderError::simple(
+            ProviderErrorKind::RequestTimeout,
+            "simulated revision timeout",
+        )),
+    ]);
+    let sup_fail = build_supervisor(prov_fail.clone());
+    let req_fail = GenerationRequest {
+        operation_id: "op-qrev-fail".to_string(),
+        convention_rules: CommitConventionRules::default(),
+        options: GenerationOptions::default(),
+        task_requirements: TaskRequirements::for_purpose(TaskPurpose::PrimaryGenerator),
+    };
+    let res_fail =
+        generate_candidates(&sup_fail, repo.path(), &req_fail, &controls, None, now).await;
+    assert_eq!(res_fail.final_state, OperationState::Completed);
+    assert_eq!(res_fail.candidates.len(), 1);
+    let kept = &res_fail.candidates[0];
+    assert_eq!(kept.provenance, CandidateProvenance::LlmGenerated);
+    assert!(!kept.quality_approved);
+    assert_eq!(kept.effective_review_label(), "NOT QUALITY-APPROVED");
+    assert_eq!(prov_fail.captured_requests.lock().unwrap().len(), 2);
 }

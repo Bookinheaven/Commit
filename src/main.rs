@@ -581,15 +581,24 @@ async fn async_main(cli: Cli) -> CliOutcome {
                     && let Some(cand) = generation.candidates.first()
                 {
                     stderr.push_str(&format!(
-                        "[{}] model={} validation={:?} quality_gate={} convention_compliant={} verified_refs={} review_required={}\n",
+                        "[{}] model={} provenance={:?} quality_approved={} validation={:?} review_state={} convention_compliant={} verified_refs={} review_required={}\n",
                         cand.candidate_id,
                         cand.provider_model_id,
+                        cand.provenance,
+                        cand.quality_approved,
                         cand.validation.status,
                         cand.validation.quality_gate_status(),
                         cand.validation.convention_compliant,
                         cand.validation.verified_evidence_count,
                         cand.review_required
                     ));
+                    if !cand.quality_approved
+                        && cand.provenance != commit::generation::CandidateProvenance::UserEdited
+                    {
+                        stderr.push_str(
+                            "  note: generated candidate did not satisfy all quality-gate checks; review, revise, or edit before committing.\n",
+                        );
+                    }
                     for issue in &cand.validation.issues {
                         stderr.push_str(&format!("  error [{}]: {}\n", issue.code, issue.message));
                     }

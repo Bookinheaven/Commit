@@ -8,12 +8,13 @@ pub mod service;
 pub mod validator;
 
 pub use model::{
-    CandidateReviewState, CandidateValidation, CommitConvention, CommitConventionRules,
-    CommitMessage, CommitMessageBody, CommitMessageCandidate, CommitMessageFooter,
-    ContextCoverageSummary, EvidenceReference, GenerationDiagnostics, GenerationFailure,
-    GenerationOptions, GenerationRequest, GenerationResult, MessageStyle, ProfileAlternative,
-    ProfileCompatibilityEntry, ProfileRecoveryInfo, RevisionContext, ValidationIssue,
-    ValidationSeverity, ValidationStatus, ValidationWarning,
+    CandidateProvenance, CandidateReviewState, CandidateValidation, CommitConvention,
+    CommitConventionRules, CommitMessage, CommitMessageBody, CommitMessageCandidate,
+    CommitMessageFooter, ContextCoverageSummary, EvidenceReference, GenerationDiagnostics,
+    GenerationFailure, GenerationOptions, GenerationRequest, GenerationResult, MessageStyle,
+    ProfileAlternative, ProfileCompatibilityEntry, ProfileRecoveryInfo, RevisionContext,
+    ValidationIssue, ValidationSeverity, ValidationStatus, ValidationWarning,
+    candidate_quality_rank, check_candidate_acceptance,
 };
 pub use parser::{
     ParsedCandidatePayload, ResponseParseError, dedupe_repeated_conventional_prefix,

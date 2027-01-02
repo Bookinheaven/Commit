@@ -181,10 +181,10 @@ pub async fn run_tui(repo_path: &Path, effective_cfg: &EffectiveConfig) -> io::R
             term_ev = events.next() => {
                 match term_ev {
                     Some(Ok(CrosstermEvent::Key(key))) if key.kind == KeyEventKind::Press => {
-                        let action = if state.screen == TuiScreen::RegenerateFeedback {
-                            handle_feedback_key(&mut state, key)
-                        } else {
-                            map_key_event(state.screen, key)
+                        let action = match state.screen {
+                            TuiScreen::RegenerateFeedback => handle_feedback_key(&mut state, key),
+                            TuiScreen::EditMessage => handle_edit_message_key(&mut state, key),
+                            _ => map_key_event(state.screen, key),
                         };
                         handle_ui_action(
                             action,
@@ -481,8 +481,18 @@ fn handle_ui_action<C: ClipboardBackend>(
                 state.dirty = true;
             }
             TuiScreen::RegenerateFeedback => state.cancel_feedback_input(),
+            TuiScreen::EditMessage => state.cancel_edit_message(),
             _ => {}
         },
+        UiAction::StartEditMessage => {
+            state.open_edit_message();
+        }
+        UiAction::CancelEditMessage => state.cancel_edit_message(),
+        UiAction::SaveEditMessage => {
+            if let Err(err) = state.apply_user_edit(&effective_cfg.convention_rules) {
+                state.set_banner(BannerKind::Warning, err);
+            }
+        }
         UiAction::CopySelected => {
             if let Some(text) = state.format_selected_message() {
                 match clipboard.copy_text(&text) {
@@ -533,7 +543,7 @@ fn handle_ui_action<C: ClipboardBackend>(
                 state.set_banner(kind, msg);
                 return;
             }
-            let msg = cand.message.format_plain();
+            let msg = cand.effective_message_text();
             match crate::git_workflow::plan_commit(
                 repo_path,
                 crate::git_workflow::CommitRequest {
@@ -1065,6 +1075,58 @@ fn handle_ui_action<C: ClipboardBackend>(
     }
 }
 
+pub fn handle_edit_message_key(state: &mut TuiState, key: crossterm::event::KeyEvent) -> UiAction {
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        return UiAction::CancelEditMessage;
+    }
+    if (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s'))
+        || (key.modifiers.contains(KeyModifiers::ALT) && key.code == KeyCode::Enter)
+    {
+        return UiAction::SaveEditMessage;
+    }
+    match key.code {
+        KeyCode::Esc => UiAction::CancelEditMessage,
+        KeyCode::Enter => {
+            state.edit_insert_newline();
+            UiAction::None
+        }
+        KeyCode::Backspace => {
+            state.edit_backspace();
+            UiAction::None
+        }
+        KeyCode::Delete => {
+            state.edit_delete();
+            UiAction::None
+        }
+        KeyCode::Left => {
+            state.edit_move_left();
+            UiAction::None
+        }
+        KeyCode::Right => {
+            state.edit_move_right();
+            UiAction::None
+        }
+        KeyCode::Home => {
+            state.edit_move_home();
+            UiAction::None
+        }
+        KeyCode::End => {
+            state.edit_move_end();
+            UiAction::None
+        }
+        KeyCode::Char(ch)
+            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT) =>
+        {
+            state.edit_insert_char(ch);
+            UiAction::None
+        }
+        _ => UiAction::None,
+    }
+}
+
 pub fn handle_feedback_key(state: &mut TuiState, key: crossterm::event::KeyEvent) -> UiAction {
     use crossterm::event::{KeyCode, KeyModifiers};
 
@@ -1191,30 +1253,17 @@ fn scan_checkpoints(
         .collect()
 }
 
-/// Enforce structural/integrity validity before allowing a generated candidate
-/// into the human-approved Git commit preview workflow.
+/// Ownership-aware candidate acceptance check before entering the Git commit preview workflow.
 ///
-/// Quality and stylistic warnings (`ReadyWithWarnings` and `RevisionSuggested`)
-/// are strictly advisory and NEVER block human acceptance. Only genuine structural
-/// or integrity failures (`Invalid`) prevent committing. Git preconditions (staged
-/// snapshot, unmerged files, approval fingerprint) remain enforced separately by
-/// `git_workflow`.
+/// Delegates to [`crate::generation::check_candidate_acceptance`]:
+/// - User-edited messages are authoritative (stylistic warnings are informational only).
+/// - LLM-generated/revised candidates reject genuine structural/integrity failures (`Invalid`).
+/// - Git preconditions (staged snapshot, unmerged files, approval fingerprint) remain enforced
+///   separately by `git_workflow`.
 pub fn check_candidate_commit_gate(
     cand: &crate::generation::CommitMessageCandidate,
 ) -> Result<(), String> {
-    if !cand.validation.is_acceptable() {
-        return Err(
-            "Cannot commit an invalid candidate — press r to revise with feedback (or c to copy manually)."
-                .to_string(),
-        );
-    }
-    if cand.message.format_plain().trim().is_empty() {
-        return Err(
-            "Cannot commit an empty candidate message — press r to revise with feedback."
-                .to_string(),
-        );
-    }
-    Ok(())
+    crate::generation::check_candidate_acceptance(cand)
 }
 
 fn make_init_error_result(

@@ -24,6 +24,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, theme: &TuiTheme) {
             &[
                 ("a / C", "Accept & preview Git commit (warnings allowed)"),
                 ("U", "Accept, commit, then confirm push separately"),
+                ("e", "Edit commit message (USER EDITED, verbatim)"),
                 ("r", "Revise selected candidate with feedback"),
                 ("c", "Copy full message (subject + body + footers)"),
                 ("v", "Toggle full validation warnings & details"),

@@ -1,6 +1,6 @@
 //! Candidate review view: navigable list + full message/validation/evidence/metrics detail.
 
-use crate::generation::{CandidateReviewState, ValidationStatus};
+use crate::generation::{CandidateProvenance, CandidateReviewState, ValidationStatus};
 use crate::tui::state::TuiState;
 use crate::tui::theme::TuiTheme;
 use ratatui::Frame;
@@ -34,17 +34,23 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTh
         .iter()
         .filter_map(|&idx| state.candidates.get(idx).map(|cand| (idx, cand)))
         .map(|(idx, cand)| {
-            let (badge, style) = match cand.validation.status {
-                ValidationStatus::Valid => ("✓", theme.success),
-                ValidationStatus::ValidWithWarnings => ("!", theme.warning),
-                ValidationStatus::Invalid => ("✗", theme.error),
+            let (badge, style) = if cand.provenance == CandidateProvenance::UserEdited {
+                ("✎", theme.accent)
+            } else {
+                match cand.validation.status {
+                    ValidationStatus::Valid => ("✓", theme.success),
+                    ValidationStatus::ValidWithWarnings => ("!", theme.warning),
+                    ValidationStatus::Invalid => ("✗", theme.error),
+                }
             };
             let dup = if cand.is_duplicate_of.is_some() {
                 " [dup]"
             } else {
                 ""
             };
-            let rev = if cand.parent_candidate_id.is_some() {
+            let rev = if cand.provenance == CandidateProvenance::UserEdited {
+                " [edited]"
+            } else if cand.parent_candidate_id.is_some() {
                 " [rev]"
             } else {
                 ""
@@ -92,11 +98,19 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTh
     if let Some(cand) = state.selected_candidate() {
         let mut lines = Vec::new();
         let review_state = cand.validation.review_state();
-        let (status_pill, pill_style) = match review_state {
-            CandidateReviewState::Ready => (" READY ", theme.badge_ok),
-            CandidateReviewState::ReadyWithWarnings => (" READY WITH WARNINGS ", theme.badge_warn),
-            CandidateReviewState::RevisionSuggested => (" READY WITH WARNINGS ", theme.badge_warn),
-            CandidateReviewState::Invalid => (" INVALID ", theme.badge_err),
+        let (status_pill, pill_style) = if cand.provenance == CandidateProvenance::UserEdited {
+            (" USER EDITED ", theme.badge_ok)
+        } else {
+            match review_state {
+                CandidateReviewState::Ready => (" READY FOR REVIEW ", theme.badge_ok),
+                CandidateReviewState::ReadyWithWarnings => {
+                    (" READY WITH WARNINGS ", theme.badge_warn)
+                }
+                CandidateReviewState::RevisionSuggested => {
+                    (" NOT QUALITY-APPROVED ", theme.badge_warn)
+                }
+                CandidateReviewState::Invalid => (" INVALID ", theme.badge_err),
+            }
         };
         let mut meta_spans = vec![
             Span::styled(status_pill, pill_style),
@@ -162,7 +176,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTh
                 theme.error,
             )));
             lines.push(Line::from(Span::styled(
-                "Action: press r to revise with feedback (or c to copy manually).",
+                "Action: press r to revise with feedback, e to edit manually, or c to copy.",
                 theme.muted,
             )));
         } else if let Some(first_warn) = cand
@@ -184,10 +198,12 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTh
                 ),
                 theme.warning,
             )));
-            let action_hint = if review_state == CandidateReviewState::RevisionSuggested {
-                "Revision suggested — still acceptable: press a/C to accept & commit, r to revise, or v for details."
+            let action_hint = if cand.provenance == CandidateProvenance::UserEdited {
+                "Informational only (user-authored) — press a/C to accept & commit, e to keep editing, or v for details."
+            } else if review_state == CandidateReviewState::RevisionSuggested {
+                "Quality gate did not pass — press r to revise, e to edit, or a/C to accept draft anyway."
             } else {
-                "Advisory warning — press a/C to accept & commit, r to revise, or v for details."
+                "Advisory warning — press a/C to accept & commit, e to edit, r to revise, or v for details."
             };
             lines.push(Line::from(Span::styled(action_hint, theme.accent)));
         }
@@ -195,18 +211,28 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTh
         // Visual rule separating metadata from the actual commit message preview.
         let rule_len = panes[1].width.saturating_sub(4).clamp(12, 64) as usize;
         lines.push(Line::from(Span::styled("─".repeat(rule_len), theme.border)));
-        lines.push(Line::from(Span::styled(&cand.message.subject, theme.title)));
-        if let Some(body) = &cand.message.body {
-            lines.push(Line::from(""));
-            for p in &body.paragraphs {
-                for l in p.lines() {
+        if let Some(exact) = &cand.user_edited_text {
+            for (li, l) in exact.lines().enumerate() {
+                if li == 0 {
+                    lines.push(Line::from(Span::styled(l.to_string(), theme.title)));
+                } else {
                     lines.push(Line::from(l.to_string()));
                 }
-                lines.push(Line::from(""));
             }
-        }
-        for f in &cand.message.footers {
-            lines.push(Line::from(Span::styled(f.format_line(), theme.accent)));
+        } else {
+            lines.push(Line::from(Span::styled(&cand.message.subject, theme.title)));
+            if let Some(body) = &cand.message.body {
+                lines.push(Line::from(""));
+                for p in &body.paragraphs {
+                    for l in p.lines() {
+                        lines.push(Line::from(l.to_string()));
+                    }
+                    lines.push(Line::from(""));
+                }
+            }
+            for f in &cand.message.footers {
+                lines.push(Line::from(Span::styled(f.format_line(), theme.accent)));
+            }
         }
 
         let has_footer_meta = state.show_validation_details

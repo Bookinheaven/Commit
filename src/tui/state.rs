@@ -23,6 +23,7 @@ pub enum TuiScreen {
     ConfirmCancel,
     Review,
     RegenerateFeedback,
+    EditMessage,
     GitPreview,
     GitPushConfirm,
     GitResult,
@@ -321,6 +322,12 @@ pub struct TuiState {
     pub feedback_cursor_char: usize,
     pub pending_revision: bool,
 
+    // Inline commit-message editor state (authoritative user edits).
+    pub edit_target_candidate_id: Option<String>,
+    pub edit_target_index: Option<usize>,
+    pub edit_input: String,
+    pub edit_cursor_char: usize,
+
     // Human-approved Git workflow state (never executes automatically).
     pub git_pending_plan: Option<crate::git_workflow::GitOperationPlan>,
     pub git_preview: Option<crate::git_workflow::GitOperationPreview>,
@@ -391,6 +398,10 @@ impl TuiState {
             feedback_input: String::new(),
             feedback_cursor_char: 0,
             pending_revision: false,
+            edit_target_candidate_id: None,
+            edit_target_index: None,
+            edit_input: String::new(),
+            edit_cursor_char: 0,
             git_pending_plan: None,
             git_preview: None,
             git_last_result: None,
@@ -809,7 +820,242 @@ impl TuiState {
     }
 
     pub fn format_selected_message(&self) -> Option<String> {
-        self.selected_candidate().map(|c| c.message.format_plain())
+        self.selected_candidate()
+            .map(CommitMessageCandidate::effective_message_text)
+    }
+
+    /// Open the inline commit-message editor pre-populated with the selected candidate's exact text.
+    pub fn open_edit_message(&mut self) -> bool {
+        if self.active_generation {
+            self.set_banner(
+                BannerKind::Warning,
+                "Cannot edit message while generation is active.",
+            );
+            return false;
+        }
+        let Some(cand) = self.candidates.get(self.candidate_cursor) else {
+            return false;
+        };
+        let text = cand.effective_message_text();
+        self.edit_target_candidate_id = Some(cand.candidate_id.clone());
+        self.edit_target_index = Some(self.candidate_cursor);
+        self.edit_cursor_char = text.chars().count();
+        self.edit_input = text;
+        self.screen = TuiScreen::EditMessage;
+        self.dirty = true;
+        true
+    }
+
+    /// Cancel inline editing and return to Review without modifying any candidate.
+    pub fn cancel_edit_message(&mut self) {
+        self.edit_target_candidate_id = None;
+        self.edit_target_index = None;
+        self.edit_input.clear();
+        self.edit_cursor_char = 0;
+        if self.screen == TuiScreen::EditMessage {
+            self.screen = TuiScreen::Review;
+        }
+        self.dirty = true;
+    }
+
+    pub fn edit_insert_char(&mut self, ch: char) {
+        let byte_idx = char_to_byte_idx(&self.edit_input, self.edit_cursor_char);
+        self.edit_input.insert(byte_idx, ch);
+        self.edit_cursor_char += 1;
+        self.dirty = true;
+    }
+
+    pub fn edit_insert_newline(&mut self) {
+        self.edit_insert_char('\n');
+    }
+
+    pub fn edit_backspace(&mut self) {
+        if self.edit_cursor_char == 0 {
+            return;
+        }
+        let start = char_to_byte_idx(&self.edit_input, self.edit_cursor_char - 1);
+        let end = char_to_byte_idx(&self.edit_input, self.edit_cursor_char);
+        self.edit_input.replace_range(start..end, "");
+        self.edit_cursor_char -= 1;
+        self.dirty = true;
+    }
+
+    pub fn edit_delete(&mut self) {
+        let len = self.edit_input.chars().count();
+        if self.edit_cursor_char >= len {
+            return;
+        }
+        let start = char_to_byte_idx(&self.edit_input, self.edit_cursor_char);
+        let end = char_to_byte_idx(&self.edit_input, self.edit_cursor_char + 1);
+        self.edit_input.replace_range(start..end, "");
+        self.dirty = true;
+    }
+
+    pub fn edit_move_left(&mut self) {
+        if self.edit_cursor_char > 0 {
+            self.edit_cursor_char -= 1;
+            self.dirty = true;
+        }
+    }
+
+    pub fn edit_move_right(&mut self) {
+        if self.edit_cursor_char < self.edit_input.chars().count() {
+            self.edit_cursor_char += 1;
+            self.dirty = true;
+        }
+    }
+
+    pub fn edit_move_home(&mut self) {
+        let mut idx = self.edit_cursor_char;
+        let chars: Vec<char> = self.edit_input.chars().collect();
+        while idx > 0 && chars[idx - 1] != '\n' {
+            idx -= 1;
+        }
+        self.edit_cursor_char = idx;
+        self.dirty = true;
+    }
+
+    pub fn edit_move_end(&mut self) {
+        let chars: Vec<char> = self.edit_input.chars().collect();
+        let mut idx = self.edit_cursor_char;
+        while idx < chars.len() && chars[idx] != '\n' {
+            idx += 1;
+        }
+        self.edit_cursor_char = idx;
+        self.dirty = true;
+    }
+
+    /// Persist the user's exact text as a new `CandidateProvenance::UserEdited` candidate.
+    ///
+    /// Preserves the original LLM candidate untouched in history (`parent_candidate_id`),
+    /// never mutates or rewrites the user's text, never triggers LLM regeneration, and clears
+    /// `quality_approved` so a user edit never falsely inherits LLM quality-gate approval.
+    pub fn apply_user_edit(
+        &mut self,
+        convention_rules: &crate::generation::CommitConventionRules,
+    ) -> Result<(), String> {
+        let exact_text = self.edit_input.clone();
+        if exact_text.trim().is_empty() {
+            return Err("Commit message cannot be empty.".to_string());
+        }
+        let parent_id = self
+            .edit_target_candidate_id
+            .clone()
+            .or_else(|| self.selected_candidate().map(|c| c.candidate_id.clone()))
+            .ok_or_else(|| "No candidate selected to edit.".to_string())?;
+        let base_cand = self
+            .candidates
+            .iter()
+            .find(|c| c.candidate_id == parent_id)
+            .cloned()
+            .ok_or_else(|| "Target candidate no longer exists.".to_string())?;
+
+        // Parse subject/body structure solely for display and informational diagnostics.
+        // The exact `user_edited_text` is NEVER rewritten or replaced.
+        let mut lines = exact_text.lines();
+        let subject = lines
+            .by_ref()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .to_string();
+        let body_rest = lines.collect::<Vec<_>>().join("\n");
+        let body = if body_rest.trim().is_empty() {
+            None
+        } else {
+            crate::generation::CommitMessageBody::from_raw_text(&body_rest)
+        };
+        let parsed_msg = crate::generation::CommitMessage {
+            subject: subject.clone(),
+            body,
+            footers: Vec::new(),
+        };
+
+        // Collect purely informational style warnings for user-edited messages.
+        let mut warnings = Vec::new();
+        if convention_rules.convention == crate::generation::CommitConvention::ConventionalCommits
+            && !subject.contains(':')
+        {
+            warnings.push(crate::generation::ValidationWarning {
+                code: "user_non_conventional_subject",
+                field: "subject",
+                message: "subject does not follow Conventional Commit syntax (informational only)"
+                    .to_string(),
+            });
+        }
+        if let Some(max_s) = convention_rules.max_subject_chars
+            && subject.chars().count() > max_s
+        {
+            warnings.push(crate::generation::ValidationWarning {
+                code: "subject_length_preference",
+                field: "subject",
+                message: format!(
+                    "subject length ({}) exceeds preferred limit ({max_s}) (informational only)",
+                    subject.chars().count()
+                ),
+            });
+        }
+        if let Some(msg) = crate::generation::validator::has_subject_repeats_type(&subject) {
+            warnings.push(crate::generation::ValidationWarning {
+                code: "subject_repeats_type",
+                field: "subject",
+                message: format!("{msg} (informational only)"),
+            });
+        }
+        let status = if warnings.is_empty() {
+            crate::generation::ValidationStatus::Valid
+        } else {
+            crate::generation::ValidationStatus::ValidWithWarnings
+        };
+        let new_id = format!("{parent_id}-edit-{}", self.candidates.len() + 1);
+        let new_cand = CommitMessageCandidate {
+            candidate_id: new_id,
+            message: parsed_msg,
+            evidence_references: base_cand.evidence_references.clone(),
+            validation: crate::generation::CandidateValidation {
+                status,
+                convention_compliant: !warnings
+                    .iter()
+                    .any(|w| w.code == "user_non_conventional_subject"),
+                issues: Vec::new(),
+                warnings,
+                review_required: false,
+                verified_evidence_count: base_cand.validation.verified_evidence_count,
+                direct_diff_evidence_count: base_cand.validation.direct_diff_evidence_count,
+                partial_diff_evidence_count: base_cand.validation.partial_diff_evidence_count,
+                manifest_summary_only_evidence_count: base_cand
+                    .validation
+                    .manifest_summary_only_evidence_count,
+                hierarchical_summary_evidence_count: base_cand
+                    .validation
+                    .hierarchical_summary_evidence_count,
+                unknown_evidence_ids: base_cand.validation.unknown_evidence_ids.clone(),
+            },
+            provider_model_id: "user".to_string(),
+            stage_id: base_cand.stage_id,
+            usage: None,
+            metrics: None,
+            is_duplicate_of: None,
+            parent_candidate_id: Some(parent_id),
+            revision_feedback: Some("user edit".to_string()),
+            provenance: crate::generation::CandidateProvenance::UserEdited,
+            quality_approved: false,
+            user_edited_text: Some(exact_text),
+            review_required: false,
+        };
+        self.candidates.push(new_cand);
+        self.candidate_cursor = self.candidates.len() - 1;
+        self.candidate_scroll = 0;
+        self.edit_target_candidate_id = None;
+        self.edit_target_index = None;
+        self.edit_input.clear();
+        self.edit_cursor_char = 0;
+        self.screen = TuiScreen::Review;
+        self.current_phase = "User edited".to_string();
+        self.set_banner(
+            BannerKind::Success,
+            "Saved USER EDITED message (original LLM candidate preserved in history — h).",
+        );
+        Ok(())
     }
 
     /// Indices of candidates shown in the primary review list.
@@ -1013,6 +1259,13 @@ impl TuiState {
             target_id, target_msg, fb,
         ))
     }
+}
+
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(i, _)| i)
+        .unwrap_or(s.len())
 }
 
 pub fn phase_label(state: OperationState) -> &'static str {

@@ -524,6 +524,9 @@ fn test_tui_long_body_wrapping_scrolling_and_full_clipboard_output() {
         is_duplicate_of: None,
         parent_candidate_id: None,
         revision_feedback: None,
+        provenance: commit::generation::CandidateProvenance::LlmGenerated,
+        quality_approved: true,
+        user_edited_text: None,
         review_required: true,
     }];
 
@@ -544,7 +547,7 @@ fn test_tui_long_body_wrapping_scrolling_and_full_clipboard_output() {
         .collect();
     assert!(top_text.contains("Overview paragraph"));
 
-    state.scroll_detail_down(24);
+    state.scroll_detail_down(26);
     term.draw(|f| render_app(f, &state, &theme)).unwrap();
     let scrolled_text: String = term
         .backend()

@@ -19,6 +19,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTh
         TuiScreen::Error => (" ERROR ", theme.badge_err),
         TuiScreen::Review => (" REVIEW ", theme.badge_ok),
         TuiScreen::RegenerateFeedback => (" REVISE ", theme.badge_info),
+        TuiScreen::EditMessage => (" EDITING ", theme.badge_warn),
         TuiScreen::GitPreview | TuiScreen::GitPushConfirm => (" CONFIRM ", theme.badge_warn),
         TuiScreen::GitResult => (" GIT ", theme.badge_ok),
         TuiScreen::Recovery | TuiScreen::ConfirmDiscardCheckpoint => {

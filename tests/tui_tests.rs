@@ -86,6 +86,9 @@ fn sample_candidate(id: &str, subject: &str, status: ValidationStatus) -> Commit
         is_duplicate_of: None,
         parent_candidate_id: None,
         revision_feedback: None,
+        provenance: commit::generation::CandidateProvenance::LlmGenerated,
+        quality_approved: status != ValidationStatus::Invalid,
+        user_edited_text: None,
         review_required: true,
     }
 }
@@ -757,6 +760,7 @@ fn warning_bearing_candidate_accepts_into_git_preview_without_committing_and_kee
 
     let make_cand =
         |id: &str, subject: &str, parent: Option<&str>, warnings: Vec<ValidationWarning>| {
+            let quality_approved = warnings.is_empty();
             CommitMessageCandidate {
                 candidate_id: id.to_string(),
                 message: CommitMessage {
@@ -771,7 +775,7 @@ fn warning_bearing_candidate_accepts_into_git_preview_without_committing_and_kee
                 },
                 evidence_references: Vec::new(),
                 validation: CandidateValidation {
-                    status: if warnings.is_empty() {
+                    status: if quality_approved {
                         ValidationStatus::Valid
                     } else {
                         ValidationStatus::ValidWithWarnings
@@ -794,6 +798,13 @@ fn warning_bearing_candidate_accepts_into_git_preview_without_committing_and_kee
                 is_duplicate_of: None,
                 parent_candidate_id: parent.map(str::to_string),
                 revision_feedback: parent.map(|_| "be more concise".to_string()),
+                provenance: if parent.is_some() {
+                    commit::generation::CandidateProvenance::LlmRevised
+                } else {
+                    commit::generation::CandidateProvenance::LlmGenerated
+                },
+                quality_approved,
+                user_edited_text: None,
                 review_required: true,
             }
         };
@@ -844,7 +855,7 @@ fn warning_bearing_candidate_accepts_into_git_preview_without_committing_and_kee
     assert_eq!(state.candidate_cursor, 0);
     assert!(check_candidate_commit_gate(state.selected_candidate().unwrap()).is_ok());
 
-    // Rendering Review for warning-bearing c0 shows READY WITH WARNINGS (not NEEDS REVISION).
+    // Rendering Review for unapproved LLM c0 shows NOT QUALITY-APPROVED (never misleadingly READY).
     let theme = TuiTheme::default();
     let backend = TestBackend::new(110, 24);
     let mut term = Terminal::new(backend).unwrap();
@@ -856,9 +867,63 @@ fn warning_bearing_candidate_accepts_into_git_preview_without_committing_and_kee
                 .collect::<String>()
         })
         .collect();
-    assert!(rows.iter().any(|r| r.contains("READY WITH WARNINGS")));
+    assert!(rows.iter().any(|r| r.contains("NOT QUALITY-APPROVED")));
     assert!(rows.iter().all(|r| !r.contains("NEEDS REVISION")));
     assert!(rows.iter().all(|r| !r.contains("quality gate blocked")));
+
+    // Inline edit workflow: pressing `e` opens EditMessage; saving marks USER EDITED,
+    // preserves exact text verbatim, keeps original c0 untouched in history, and allows acceptance.
+    assert_eq!(
+        map_key_event(
+            TuiScreen::Review,
+            KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE)
+        ),
+        UiAction::StartEditMessage
+    );
+    assert!(state.open_edit_message());
+    assert_eq!(state.screen, TuiScreen::EditMessage);
+    state.edit_input = "   ".to_string();
+    assert!(
+        state
+            .apply_user_edit(&CommitConventionRules::default())
+            .is_err()
+    );
+    assert_eq!(state.screen, TuiScreen::EditMessage);
+
+    let exact_user_text = "WIP quick fix  \n\nIntentional short note.\n".to_string();
+    state.edit_input = exact_user_text.clone();
+    state.edit_cursor_char = exact_user_text.chars().count();
+    state
+        .apply_user_edit(&CommitConventionRules::default())
+        .unwrap();
+    assert_eq!(state.screen, TuiScreen::Review);
+    let edited = state.selected_candidate().unwrap();
+    assert_eq!(
+        edited.provenance,
+        commit::generation::CandidateProvenance::UserEdited
+    );
+    assert!(!edited.quality_approved);
+    assert_eq!(edited.parent_candidate_id.as_deref(), Some("c0"));
+    assert_eq!(edited.effective_message_text(), exact_user_text);
+    assert_eq!(state.format_selected_message(), Some(exact_user_text));
+    assert_eq!(edited.effective_review_label(), "USER EDITED");
+    assert!(check_candidate_commit_gate(edited).is_ok());
+    // Original c0 remains intact and unchanged!
+    assert_eq!(
+        state.candidates[0].message.subject,
+        "feat: feat: enhance a with new features"
+    );
+    term.draw(|f| render_app(f, &state, &theme)).unwrap();
+    let edited_rows: Vec<String> = (0..term.backend().buffer().area.height)
+        .map(|y| {
+            (0..term.backend().buffer().area.width)
+                .map(|x| term.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect();
+    assert!(edited_rows.iter().any(|r| r.contains("USER EDITED")));
+    assert!(edited_rows.iter().any(|r| r.contains("WIP quick fix")));
+    assert!(edited_rows.iter().all(|r| !r.contains("NEEDS REVISION")));
 
     // Planning commit for c0 does NOT mutate HEAD and stale index change blocks execution.
     let plan = plan_commit(

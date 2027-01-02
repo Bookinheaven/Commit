@@ -266,6 +266,19 @@ pub struct CandidateValidation {
     pub unknown_evidence_ids: Vec<String>,
 }
 
+/// Authorship/provenance of the current candidate message text.
+///
+/// LLM-generated and LLM-revised messages are evaluated against the generated-message
+/// quality gate before presentation. User-edited messages are authoritative: their exact
+/// text is preserved verbatim and AI stylistic warnings remain informational only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CandidateProvenance {
+    #[default]
+    LlmGenerated,
+    LlmRevised,
+    UserEdited,
+}
+
 /// Candidate review readiness separated strictly from Git execution preconditions.
 ///
 /// Only [`CandidateReviewState::Invalid`] indicates a structural or integrity failure that
@@ -322,6 +335,12 @@ impl CandidateValidation {
             .iter()
             .filter(|w| REVISION_RECOMMENDED_WARNING_CODES.contains(&w.code))
             .collect()
+    }
+
+    /// True when the candidate passed the generated-message quality gate with zero fatal
+    /// errors and zero revision-recommended quality defects.
+    pub fn is_quality_approved(&self) -> bool {
+        self.status != ValidationStatus::Invalid && self.quality_gate_blocking_warnings().is_empty()
     }
 
     /// True when the candidate is structurally valid and safe for explicit human acceptance
@@ -384,7 +403,84 @@ pub struct CommitMessageCandidate {
     /// Optional user feedback that guided this revision (None for initial candidates or blank feedback).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision_feedback: Option<String>,
+    /// Authorship/provenance separating LLM output from authoritative user edits.
+    #[serde(default)]
+    pub provenance: CandidateProvenance,
+    /// True only when an LLM-generated/revised candidate passed the generated-message quality gate.
+    /// Always `false` for [`CandidateProvenance::UserEdited`] candidates.
+    #[serde(default)]
+    pub quality_approved: bool,
+    /// Exact verbatim text entered by the user when `provenance == CandidateProvenance::UserEdited`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_edited_text: Option<String>,
     pub review_required: bool,
+}
+
+impl CommitMessageCandidate {
+    /// Return the exact message text to display, copy, or pass to Git commit planning.
+    /// For [`CandidateProvenance::UserEdited`] candidates this preserves the user's text verbatim.
+    pub fn effective_message_text(&self) -> String {
+        self.user_edited_text
+            .clone()
+            .unwrap_or_else(|| self.message.format_plain())
+    }
+
+    /// Ownership-aware review status label shared across CLI and TUI.
+    pub fn effective_review_label(&self) -> &'static str {
+        if self.provenance == CandidateProvenance::UserEdited {
+            return "USER EDITED";
+        }
+        match self.validation.review_state() {
+            CandidateReviewState::Ready => "READY FOR REVIEW",
+            CandidateReviewState::ReadyWithWarnings => "READY WITH WARNINGS",
+            CandidateReviewState::RevisionSuggested => "NOT QUALITY-APPROVED",
+            CandidateReviewState::Invalid => "INVALID",
+        }
+    }
+}
+
+/// Rank a candidate validation result so lower tuples are strictly better without
+/// rewarding verbosity, length, or bullet count.
+pub fn candidate_quality_rank(validation: &CandidateValidation) -> (u8, usize, usize, usize) {
+    let status_rank = match validation.status {
+        ValidationStatus::Valid => 0,
+        ValidationStatus::ValidWithWarnings => 1,
+        ValidationStatus::Invalid => 2,
+    };
+    (
+        status_rank,
+        validation.issues.len(),
+        validation.quality_gate_blocking_warnings().len(),
+        validation.warnings.len(),
+    )
+}
+
+/// Ownership-aware candidate acceptance check shared by CLI and TUI.
+///
+/// - [`CandidateProvenance::UserEdited`]: rejects only empty/unusable text; stylistic and
+///   quality warnings are purely informational and never block the user.
+/// - [`CandidateProvenance::LlmGenerated`] / [`CandidateProvenance::LlmRevised`]: rejects
+///   structural/integrity failures (`Invalid`); valid drafts remain explicitly labeled so
+///   the user retains final authority without misrepresenting unapproved output.
+pub fn check_candidate_acceptance(cand: &CommitMessageCandidate) -> Result<(), String> {
+    let plain = cand.effective_message_text();
+    if plain.trim().is_empty() || cand.message.subject.trim().is_empty() {
+        return Err(
+            "Cannot accept an empty commit message — edit or regenerate first.".to_string(),
+        );
+    }
+    match cand.provenance {
+        CandidateProvenance::UserEdited => Ok(()),
+        CandidateProvenance::LlmGenerated | CandidateProvenance::LlmRevised => {
+            if !cand.validation.is_acceptable() {
+                return Err(
+                    "Cannot accept an invalid LLM candidate — press r to revise with feedback or e to edit manually."
+                        .to_string(),
+                );
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Focused revision context referencing a single previous candidate and optional user feedback.

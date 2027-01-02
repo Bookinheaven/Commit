@@ -54,6 +54,7 @@ pub fn render_app(frame: &mut Frame<'_>, state: &TuiState, theme: &TuiTheme) {
         TuiScreen::RegenerateFeedback => {
             components::feedback::render(frame, layout[1], state, theme)
         }
+        TuiScreen::EditMessage => components::edit_message::render(frame, layout[1], state, theme),
         TuiScreen::GitPreview => {
             components::git_workflow::render_preview(frame, layout[1], state, theme)
         }

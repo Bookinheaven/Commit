@@ -2,6 +2,7 @@
 
 pub mod candidates;
 pub mod diagnostics;
+pub mod edit_message;
 pub mod feedback;
 pub mod generation;
 pub mod git_workflow;

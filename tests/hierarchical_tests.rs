@@ -2320,40 +2320,50 @@ fn quality_warnings_never_block_human_acceptance_while_invalid_remains_rejected(
     let make_cand = |subject: &str,
                      status: ValidationStatus,
                      warnings: Vec<ValidationWarning>,
-                     issues: Vec<ValidationIssue>| CommitMessageCandidate {
-        candidate_id: "c0".to_string(),
-        message: CommitMessage {
-            subject: subject.to_string(),
-            body: Some(CommitMessageBody {
-                paragraphs: vec![
-                    "Simplify parser error paths.".to_string(),
-                    "- Return typed error on invalid input.".to_string(),
-                ],
-            }),
-            footers: Vec::new(),
-        },
-        evidence_references: Vec::new(),
-        validation: CandidateValidation {
-            status,
-            convention_compliant: status != ValidationStatus::Invalid,
-            issues,
-            warnings,
+                     issues: Vec<ValidationIssue>| {
+        let quality_approved = status == ValidationStatus::Valid
+            || (status == ValidationStatus::ValidWithWarnings
+                && warnings.iter().all(|w| {
+                    !commit::generation::model::REVISION_RECOMMENDED_WARNING_CODES.contains(&w.code)
+                }));
+        CommitMessageCandidate {
+            candidate_id: "c0".to_string(),
+            message: CommitMessage {
+                subject: subject.to_string(),
+                body: Some(CommitMessageBody {
+                    paragraphs: vec![
+                        "Simplify parser error paths.".to_string(),
+                        "- Return typed error on invalid input.".to_string(),
+                    ],
+                }),
+                footers: Vec::new(),
+            },
+            evidence_references: Vec::new(),
+            validation: CandidateValidation {
+                status,
+                convention_compliant: status != ValidationStatus::Invalid,
+                issues,
+                warnings,
+                review_required: true,
+                verified_evidence_count: 0,
+                direct_diff_evidence_count: 0,
+                partial_diff_evidence_count: 0,
+                manifest_summary_only_evidence_count: 0,
+                hierarchical_summary_evidence_count: 0,
+                unknown_evidence_ids: Vec::new(),
+            },
+            provider_model_id: "m".to_string(),
+            stage_id: 0,
+            usage: None,
+            metrics: None,
+            is_duplicate_of: None,
+            parent_candidate_id: None,
+            revision_feedback: None,
+            provenance: commit::generation::CandidateProvenance::LlmGenerated,
+            quality_approved,
+            user_edited_text: None,
             review_required: true,
-            verified_evidence_count: 0,
-            direct_diff_evidence_count: 0,
-            partial_diff_evidence_count: 0,
-            manifest_summary_only_evidence_count: 0,
-            hierarchical_summary_evidence_count: 0,
-            unknown_evidence_ids: Vec::new(),
-        },
-        provider_model_id: "m".to_string(),
-        stage_id: 0,
-        usage: None,
-        metrics: None,
-        is_duplicate_of: None,
-        parent_candidate_id: None,
-        revision_feedback: None,
-        review_required: true,
+        }
     };
 
     // 1. Duplicate commit-type prefix + redundant wording is RevisionSuggested (advisory) — STILL acceptable!
@@ -2402,7 +2412,7 @@ fn quality_warnings_never_block_human_acceptance_while_invalid_remains_rejected(
     assert!(
         check_candidate_commit_gate(&invalid)
             .unwrap_err()
-            .contains("invalid candidate")
+            .contains("invalid LLM candidate")
     );
 
     // 3. ReadyWithWarnings (e.g., subject_length_preference) remains allowed.

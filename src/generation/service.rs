@@ -392,7 +392,7 @@ where
                 {
                     body.wrap_lines(max_b);
                 }
-                let (evidence_references, validation) = validate_candidate_with_style(
+                let (mut evidence_references, mut validation) = validate_candidate_with_style(
                     &parsed.message,
                     &parsed.evidence_ids,
                     &catalog,
@@ -400,6 +400,119 @@ where
                     &prepared.context_package,
                     request.options.message_style,
                 );
+                let mut winning_provenance = if request.options.revision.is_some() {
+                    crate::generation::CandidateProvenance::LlmRevised
+                } else {
+                    crate::generation::CandidateProvenance::LlmGenerated
+                };
+                let mut winning_parent_id = parent_candidate_id.clone();
+                let mut winning_feedback = revision_feedback.clone();
+
+                // Single bounded internal LLM quality revision when an initial generated candidate
+                // fails structural or revision-recommended quality checks. Only a strictly better
+                // candidate (per `candidate_quality_rank`, never rewarding verbosity) replaces the
+                // original; intermediate drafts are never exposed in the primary candidate list.
+                if request.options.revision.is_none()
+                    && !validation.is_quality_approved()
+                    && !controls.operation_token().is_cancelled()
+                {
+                    let mut finding_parts: Vec<String> = validation
+                        .issues
+                        .iter()
+                        .map(|i| format!("[{}] {}", i.code, i.message))
+                        .collect();
+                    finding_parts.extend(
+                        validation
+                            .quality_gate_blocking_warnings()
+                            .iter()
+                            .map(|w| format!("[{}] {}", w.code, w.message)),
+                    );
+                    if !finding_parts.is_empty() {
+                        let auto_feedback = format!(
+                            "Fix these validation findings without adding filler or inventing facts: {}",
+                            finding_parts.join("; ")
+                        );
+                        let mut q_opts = request.options.clone();
+                        q_opts.revision = Some(crate::generation::model::RevisionContext::new(
+                            candidate_id.clone(),
+                            parsed.message.format_plain(),
+                            Some(auto_feedback.clone()),
+                        ));
+                        let q_factory = PrimaryGeneratorRequestFactory::new(
+                            request.convention_rules.clone(),
+                            q_opts,
+                        );
+                        let q_op_id = format!("{op_id}-qrev");
+                        if let Ok(mut q_prep) = supervisor
+                            .prepare(&q_op_id, repo_path, controls, events, now)
+                            .await
+                            && q_prep.snapshot.fingerprint.to_string() == current_fp
+                        {
+                            let q_exec = supervisor
+                                .execute(&mut q_prep, &q_factory, controls, events, now)
+                                .await;
+                            if q_exec.final_state == OperationState::Completed
+                                && let Some(q_stage) = q_exec.completed_stages.last()
+                                && let Ok(mut q_parsed) = parse_candidate_response(&q_stage.text)
+                            {
+                                q_parsed.message.subject =
+                                    crate::generation::scope::apply_deterministic_scope(
+                                        &q_parsed.message.subject,
+                                        resolved_scope.scope.as_deref(),
+                                        &request.convention_rules,
+                                    );
+                                if let Some(max_b) = request.convention_rules.max_body_line_chars
+                                    && let Some(body) = q_parsed.message.body.as_mut()
+                                {
+                                    body.wrap_lines(max_b);
+                                }
+                                let (q_refs, q_val) = validate_candidate_with_style(
+                                    &q_parsed.message,
+                                    &q_parsed.evidence_ids,
+                                    &catalog,
+                                    &request.convention_rules,
+                                    &prepared.context_package,
+                                    request.options.message_style,
+                                );
+                                if crate::generation::candidate_quality_rank(&q_val)
+                                    < crate::generation::candidate_quality_rank(&validation)
+                                {
+                                    notes.push(format!(
+                                        "internal_quality_revision: attempted=true improved=true prev_status={:?} new_status={:?}",
+                                        validation.status, q_val.status
+                                    ));
+                                    parsed = q_parsed;
+                                    evidence_references = q_refs;
+                                    validation = q_val;
+                                    winning_model_id = q_stage.model_id.clone();
+                                    winning_stage_id = q_stage.stage_id;
+                                    winning_usage = q_stage.usage.clone();
+                                    winning_metrics = q_stage.metrics.clone();
+                                    winning_provenance =
+                                        crate::generation::CandidateProvenance::LlmRevised;
+                                    winning_parent_id = Some(candidate_id.clone());
+                                    winning_feedback = Some(auto_feedback);
+                                } else {
+                                    notes.push(
+                                        "internal_quality_revision: attempted=true improved=false (preserved original)"
+                                            .to_string(),
+                                    );
+                                }
+                            } else {
+                                notes.push(
+                                    "internal_quality_revision: attempted=true failed=true (preserved original)"
+                                        .to_string(),
+                                );
+                            }
+                        } else {
+                            notes.push(
+                                "internal_quality_revision: skipped_or_snapshot_changed (preserved original)"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+
                 let normalized_plain = parsed.message.format_plain().trim().to_string();
                 let is_duplicate_of = seen_texts.get(&normalized_plain).cloned();
                 if is_duplicate_of.is_some() {
@@ -408,6 +521,7 @@ where
                     seen_texts.insert(normalized_plain, candidate_id.clone());
                 }
 
+                let quality_approved = validation.is_quality_approved();
                 candidates.push(CommitMessageCandidate {
                     candidate_id,
                     message: parsed.message,
@@ -419,8 +533,11 @@ where
                     usage: winning_usage,
                     metrics: winning_metrics,
                     is_duplicate_of,
-                    parent_candidate_id: parent_candidate_id.clone(),
-                    revision_feedback: revision_feedback.clone(),
+                    parent_candidate_id: winning_parent_id,
+                    revision_feedback: winning_feedback,
+                    provenance: winning_provenance,
+                    quality_approved,
+                    user_edited_text: None,
                 });
             }
             Err(parse_err) => {
@@ -671,6 +788,12 @@ where
                 &context_package,
                 request.options.message_style,
             );
+            let provenance = if request.options.revision.is_some() {
+                crate::generation::CandidateProvenance::LlmRevised
+            } else {
+                crate::generation::CandidateProvenance::LlmGenerated
+            };
+            let quality_approved = validation.is_quality_approved();
             let candidate = CommitMessageCandidate {
                 candidate_id,
                 message: parsed.message,
@@ -692,6 +815,9 @@ where
                     .revision
                     .as_ref()
                     .and_then(|r| r.user_feedback.clone()),
+                provenance,
+                quality_approved,
+                user_edited_text: None,
             };
             GenerationResult {
                 operation_id: exec_res.operation_id,

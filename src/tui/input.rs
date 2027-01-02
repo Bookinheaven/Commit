@@ -17,6 +17,9 @@ pub enum UiAction {
     Regenerate,
     SubmitFeedback,
     CancelFeedback,
+    StartEditMessage,
+    SaveEditMessage,
+    CancelEditMessage,
     CopySelected,
     ToggleValidationDetails,
     ToggleRevisionHistory,
@@ -115,6 +118,7 @@ pub fn map_key_event(screen: TuiScreen, key: KeyEvent) -> UiAction {
             KeyCode::Char('v') => UiAction::ToggleValidationDetails,
             KeyCode::Char('h') => UiAction::ToggleRevisionHistory,
             KeyCode::Char('r') => UiAction::Regenerate,
+            KeyCode::Char('e') => UiAction::StartEditMessage,
             KeyCode::Char('m') => UiAction::OpenModelSelection,
             KeyCode::Char('?') => UiAction::ToggleHelp,
             KeyCode::Esc => UiAction::Back,
@@ -132,6 +136,21 @@ pub fn map_key_event(screen: TuiScreen, key: KeyEvent) -> UiAction {
                 UiAction::SubmitFeedback
             } else if key.code == KeyCode::Esc {
                 UiAction::CancelFeedback
+            } else {
+                UiAction::None
+            }
+        }
+        TuiScreen::EditMessage => {
+            if (key
+                .modifiers
+                .contains(crossterm::event::KeyModifiers::CONTROL)
+                && key.code == KeyCode::Char('s'))
+                || (key.modifiers.contains(crossterm::event::KeyModifiers::ALT)
+                    && key.code == KeyCode::Enter)
+            {
+                UiAction::SaveEditMessage
+            } else if key.code == KeyCode::Esc {
+                UiAction::CancelEditMessage
             } else {
                 UiAction::None
             }

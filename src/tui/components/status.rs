@@ -58,13 +58,19 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTh
         TuiScreen::Review => &[
             ("↑/↓/j/k", "Nav"),
             ("a/C", "Accept&Commit"),
-            ("U", "Commit+Push"),
+            ("e", "Edit"),
             ("r", "Revise"),
             ("c", "Copy"),
             ("v", "Warnings"),
             ("h", "History"),
             ("?", "Help"),
             ("q", "Quit"),
+        ],
+        TuiScreen::EditMessage => &[
+            ("Ctrl+S / Alt+Enter", "Save User Edit"),
+            ("Enter", "Newline"),
+            ("←/→/Home/End", "Cursor"),
+            ("Esc", "Cancel"),
         ],
         TuiScreen::RegenerateFeedback => &[
             ("Ctrl+S / Alt+Enter", "Submit"),
