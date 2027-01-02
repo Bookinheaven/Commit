@@ -963,3 +963,173 @@ fn warning_bearing_candidate_accepts_into_git_preview_without_committing_and_kee
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn generation_settings_screen_quick_toggles_cancel_and_shortcuts() {
+    use commit::generation::MessageStyle;
+    use commit::policy::WorkloadMode;
+    use commit::tui::TuiStrategy;
+
+    let mut state = TuiState::new(
+        sample_repo(2, true),
+        ResourceProfile::Balanced,
+        "ConventionalCommits".to_string(),
+        1,
+        Some("qwen2.5-coder:3b".to_string()),
+    );
+    state.models = vec![
+        TuiModelItem {
+            model_id: "qwen2.5-coder:3b".to_string(),
+            loaded: true,
+            eligible: true,
+            summary: "size=3B".to_string(),
+            warnings: Vec::new(),
+        },
+        TuiModelItem {
+            model_id: "qwen2.5-coder:7b".to_string(),
+            loaded: false,
+            eligible: true,
+            summary: "size=7B".to_string(),
+            warnings: Vec::new(),
+        },
+    ];
+
+    // 1. Overview shortcuts are distinct and conflict-free.
+    assert_eq!(
+        map_key_event(
+            TuiScreen::Overview,
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE)
+        ),
+        UiAction::OpenSettings
+    );
+    assert_eq!(
+        map_key_event(
+            TuiScreen::Overview,
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE)
+        ),
+        UiAction::QuickCycleProfile
+    );
+    assert_eq!(
+        map_key_event(
+            TuiScreen::Overview,
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE)
+        ),
+        UiAction::QuickToggleStyle
+    );
+    assert_eq!(
+        map_key_event(
+            TuiScreen::Overview,
+            KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE)
+        ),
+        UiAction::OpenModelSelection
+    );
+
+    // 2. Quick toggles update session state only (saved defaults untouched).
+    state.quick_cycle_profile();
+    assert_eq!(state.profile, ResourceProfile::Quality);
+    assert_eq!(state.default_profile, ResourceProfile::Balanced);
+    state.quick_cycle_profile();
+    assert_eq!(state.profile, ResourceProfile::Simple);
+    state.quick_cycle_profile();
+    assert_eq!(state.profile, ResourceProfile::Balanced);
+
+    state.quick_toggle_style();
+    assert_eq!(state.message_style, MessageStyle::Concise);
+    assert_eq!(state.default_message_style, MessageStyle::Detailed);
+
+    // 3. Settings screen: edit draft then Cancel discards unsaved edits.
+    state.open_settings();
+    assert_eq!(state.screen, TuiScreen::Settings);
+    state.settings_cycle(true); // Balanced -> Quality
+    state.settings_move_down();
+    state.settings_cycle(true); // Concise -> Detailed
+    state.settings_move_down();
+    state.settings_cycle(true); // Auto -> Single
+    assert_eq!(state.settings_draft.profile, ResourceProfile::Quality);
+    assert_eq!(state.settings_draft.strategy, TuiStrategy::Single);
+    state.cancel_settings();
+    assert_eq!(state.screen, TuiScreen::Overview);
+    assert_eq!(state.profile, ResourceProfile::Balanced);
+    assert_eq!(state.message_style, MessageStyle::Concise);
+    assert_eq!(state.generation_strategy, TuiStrategy::Auto);
+
+    // 4. Settings screen: Apply updates session settings without overwriting saved defaults.
+    state.open_settings();
+    state.settings_cycle(true); // Balanced -> Quality
+    state.settings_move_down();
+    // style row already Concise
+    state.settings_move_down();
+    state.settings_cycle(false); // Auto -> Hierarchical
+    state.settings_move_down();
+    state.settings_cycle(true); // cycle model
+    state.settings_move_down();
+    state.settings_cycle(true); // Standard -> Extended
+    state.apply_settings_session();
+    assert_eq!(state.profile, ResourceProfile::Quality);
+    assert_eq!(state.default_profile, ResourceProfile::Balanced);
+    assert_eq!(state.message_style, MessageStyle::Concise);
+    assert_eq!(state.default_message_style, MessageStyle::Detailed);
+    assert_eq!(state.generation_strategy, TuiStrategy::Hierarchical);
+    assert_eq!(state.workload_mode, WorkloadMode::Extended);
+    assert_eq!(state.default_workload_mode, WorkloadMode::Standard);
+
+    // 5. Settings cannot be changed while a generation is active.
+    state.active_generation = true;
+    state.open_settings();
+    assert_eq!(state.screen, TuiScreen::Overview);
+    state.quick_cycle_profile();
+    assert_eq!(state.profile, ResourceProfile::Quality);
+    state.quick_toggle_style();
+    assert_eq!(state.message_style, MessageStyle::Concise);
+    state.active_generation = false;
+
+    // 6. Render Settings, Overview, and Help cleanly without panics and verify key text.
+    let theme = TuiTheme::default();
+    let backend = TestBackend::new(110, 24);
+    let mut term = Terminal::new(backend).unwrap();
+
+    state.screen = TuiScreen::Settings;
+    state.settings_cursor = 0;
+    term.draw(|f| render_app(f, &state, &theme)).unwrap();
+    let settings_txt: String = term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(settings_txt.contains("Generation Settings"));
+    assert!(settings_txt.contains("Profile"));
+    assert!(settings_txt.contains("Message Style"));
+    assert!(settings_txt.contains("Strategy"));
+    assert!(settings_txt.contains("[session]"));
+    assert!(settings_txt.contains("Saved defaults:"));
+
+    state.screen = TuiScreen::Overview;
+    term.draw(|f| render_app(f, &state, &theme)).unwrap();
+    let ov_txt: String = term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(ov_txt.contains("Quality"));
+    assert!(ov_txt.contains("Concise"));
+    assert!(ov_txt.contains("(session)"));
+    assert!(ov_txt.contains("Settings"));
+
+    state.screen = TuiScreen::Help;
+    term.draw(|f| render_app(f, &state, &theme)).unwrap();
+    let help_txt: String = term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(help_txt.contains("Open Generation Settings"));
+    assert!(help_txt.contains("Quick-cycle Profile"));
+    assert!(help_txt.contains("Quick-toggle Style"));
+    assert!(help_txt.contains("Edit commit message"));
+}

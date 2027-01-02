@@ -40,6 +40,7 @@ pub fn render_app(frame: &mut Frame<'_>, state: &TuiState, theme: &TuiTheme) {
         TuiScreen::ModelSelection => {
             components::diagnostics::render_models(frame, layout[1], state, theme)
         }
+        TuiScreen::Settings => components::settings::render(frame, layout[1], state, theme),
         TuiScreen::Recovery => {
             components::diagnostics::render_recovery(frame, layout[1], state, theme)
         }

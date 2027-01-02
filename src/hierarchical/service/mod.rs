@@ -3699,16 +3699,21 @@ where
             }
         }
 
-        let mut body = CommitMessageBody {
-            paragraphs: vec![
-                synth_out.overview.clone(),
-                synth_out
-                    .implementation_bullets
-                    .iter()
-                    .map(|b| format!("- {}", b.text))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            ],
+        let mut body = match req.options.message_style {
+            crate::generation::MessageStyle::Concise => CommitMessageBody {
+                paragraphs: vec![synth_out.overview.clone()],
+            },
+            crate::generation::MessageStyle::Detailed => CommitMessageBody {
+                paragraphs: vec![
+                    synth_out.overview.clone(),
+                    synth_out
+                        .implementation_bullets
+                        .iter()
+                        .map(|b| format!("- {}", b.text))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ],
+            },
         };
         if let Some(max_b) = req.convention_rules.max_body_line_chars {
             body.wrap_lines(max_b);

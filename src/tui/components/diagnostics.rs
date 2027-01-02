@@ -96,13 +96,39 @@ pub fn render_overview(frame: &mut Frame<'_>, area: Rect, state: &TuiState, them
             Line::from(vec![
                 Span::styled("Profile     ", theme.muted),
                 Span::styled(format!("{:?}", state.profile), theme.accent),
-                Span::styled(format!("  ·  {}", state.convention_label), theme.muted),
+                Span::styled(
+                    if state.profile != state.default_profile {
+                        " (session)"
+                    } else {
+                        ""
+                    },
+                    theme.warning,
+                ),
+                Span::styled("  ·  Style: ", theme.muted),
+                Span::styled(format!("{:?}", state.message_style), theme.accent),
+                Span::styled(
+                    if state.message_style != state.default_message_style {
+                        " (session)"
+                    } else {
+                        ""
+                    },
+                    theme.warning,
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("Strategy    ", theme.muted),
+                Span::raw(format!(
+                    "{}  ·  {}  ·  {}",
+                    state.generation_strategy.label(),
+                    state.convention_label,
+                    state.repo.storage_mode
+                )),
             ]),
             Line::from(vec![
                 Span::styled("Candidates  ", theme.muted),
                 Span::raw(format!(
-                    "{}  ·  {}",
-                    state.candidate_count, state.repo.storage_mode
+                    "{}  ·  press s for Settings",
+                    state.candidate_count
                 )),
             ]),
             Line::from(vec![

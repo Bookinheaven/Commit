@@ -26,6 +26,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTh
             (" RECOVERY ", theme.badge_warn)
         }
         TuiScreen::ModelSelection => (" MODELS ", theme.badge_info),
+        TuiScreen::Settings => (" SETTINGS ", theme.badge_info),
         TuiScreen::ConfirmCancel => (" CANCEL? ", theme.badge_warn),
         TuiScreen::Help => (" HELP ", theme.badge_info),
         TuiScreen::Overview => (" READY ", theme.badge_ok),
@@ -41,6 +42,8 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTh
         Span::styled(format!(" ({})", state.repo.head_label), theme.muted),
         Span::styled("  ·  ", theme.muted),
         Span::styled(format!("{:?}", state.profile), theme.accent),
+        Span::styled("  ·  ", theme.muted),
+        Span::styled(format!("{:?}", state.message_style), theme.accent),
         Span::styled("  ·  ", theme.muted),
         Span::styled(model.to_string(), theme.normal),
     ]);

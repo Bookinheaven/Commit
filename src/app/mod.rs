@@ -424,17 +424,40 @@ pub fn run_config_show(effective_cfg: &EffectiveConfig, format: OutputFormat) ->
 
     let mut out = String::new();
     out.push_str(&format!("schema_version:   {}\n", view.schema_version));
-    out.push_str(&format!("profile:          {:?}\n", view.profile));
+    out.push_str(&format!(
+        "profile:          {:?}  [{}]\n",
+        view.profile,
+        view.sources.profile.label()
+    ));
+    out.push_str(&format!(
+        "style:            {:?}  [{}]\n",
+        view.message_style,
+        view.sources.message_style.label()
+    ));
+    out.push_str(&format!(
+        "workload_mode:    {:?}  [{}]\n",
+        view.workload_mode,
+        view.sources.workload_mode.label()
+    ));
     out.push_str(&format!(
         "provider:         {} ({})\n",
         view.provider_name, view.provider_endpoint
     ));
     out.push_str(&format!(
-        "preferred_model:  {}\n",
-        view.preferred_model.as_deref().unwrap_or("(auto/select)")
+        "preferred_model:  {}  [{}]\n",
+        view.preferred_model.as_deref().unwrap_or("(auto/select)"),
+        view.sources.preferred_model.label()
     ));
-    out.push_str(&format!("convention:       {:?}\n", view.convention));
-    out.push_str(&format!("candidate_count:  {}\n", view.candidate_count));
+    out.push_str(&format!(
+        "convention:       {:?}  [{}]\n",
+        view.convention,
+        view.sources.convention.label()
+    ));
+    out.push_str(&format!(
+        "candidate_count:  {}  [{}]\n",
+        view.candidate_count,
+        view.sources.candidate_count.label()
+    ));
     out.push_str(&format!(
         "remote_allowed:   {}\n",
         view.allow_remote_endpoint

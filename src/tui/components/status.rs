@@ -29,10 +29,20 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTh
     let shortcuts: &[(&str, &str)] = match state.screen {
         TuiScreen::Overview => &[
             ("Enter/g", "Generate"),
+            ("s", "Settings"),
+            ("p", "Profile"),
+            ("t", "Style"),
             ("m", "Models"),
             ("R", "Recovery"),
             ("?", "Help"),
             ("q", "Quit"),
+        ],
+        TuiScreen::Settings => &[
+            ("↑/↓/j/k", "Select"),
+            ("←/→/h/l/Space", "Change"),
+            ("Enter", "Apply Session"),
+            ("w/Ctrl+S", "Save Default"),
+            ("Esc", "Cancel"),
         ],
         TuiScreen::ModelSelection => &[
             ("↑/↓/j/k", "Navigate"),
@@ -60,11 +70,11 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTh
             ("a/C", "Accept&Commit"),
             ("e", "Edit"),
             ("r", "Revise"),
+            ("s", "Settings"),
             ("c", "Copy"),
             ("v", "Warnings"),
             ("h", "History"),
             ("?", "Help"),
-            ("q", "Quit"),
         ],
         TuiScreen::EditMessage => &[
             ("Ctrl+S / Alt+Enter", "Save User Edit"),

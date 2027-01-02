@@ -28,6 +28,14 @@ pub enum UiAction {
     ConfirmGitOperationYes,
     ConfirmGitOperationNo,
     OpenModelSelection,
+    OpenSettings,
+    QuickCycleProfile,
+    QuickToggleStyle,
+    SettingsPrev,
+    SettingsNext,
+    ApplySettingsSession,
+    SaveSettingsDefault,
+    CancelSettings,
     OpenRecovery,
     SwitchProfileAndRetry,
     ApproveExtendedAndRetry,
@@ -68,12 +76,32 @@ pub fn map_key_event(screen: TuiScreen, key: KeyEvent) -> UiAction {
         },
         TuiScreen::Overview => match key.code {
             KeyCode::Enter | KeyCode::Char('g') => UiAction::StartGeneration,
+            KeyCode::Char('s') => UiAction::OpenSettings,
+            KeyCode::Char('p') => UiAction::QuickCycleProfile,
+            KeyCode::Char('t') => UiAction::QuickToggleStyle,
             KeyCode::Char('m') => UiAction::OpenModelSelection,
             KeyCode::Char('R') => UiAction::OpenRecovery,
             KeyCode::Char('?') => UiAction::ToggleHelp,
             KeyCode::Char('q') | KeyCode::Esc => UiAction::Quit,
             _ => UiAction::None,
         },
+        TuiScreen::Settings => {
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
+                return UiAction::SaveSettingsDefault;
+            }
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => UiAction::MoveUp,
+                KeyCode::Down | KeyCode::Char('j') => UiAction::MoveDown,
+                KeyCode::Left | KeyCode::Char('h') => UiAction::SettingsPrev,
+                KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => UiAction::SettingsNext,
+                KeyCode::Enter => UiAction::ApplySettingsSession,
+                KeyCode::Char('w') => UiAction::SaveSettingsDefault,
+                KeyCode::Esc => UiAction::CancelSettings,
+                KeyCode::Char('?') => UiAction::ToggleHelp,
+                KeyCode::Char('q') => UiAction::CancelSettings,
+                _ => UiAction::None,
+            }
+        }
         TuiScreen::Recovery => match key.code {
             KeyCode::Up | KeyCode::Char('k') => UiAction::MoveUp,
             KeyCode::Down | KeyCode::Char('j') => UiAction::MoveDown,
@@ -119,6 +147,7 @@ pub fn map_key_event(screen: TuiScreen, key: KeyEvent) -> UiAction {
             KeyCode::Char('h') => UiAction::ToggleRevisionHistory,
             KeyCode::Char('r') => UiAction::Regenerate,
             KeyCode::Char('e') => UiAction::StartEditMessage,
+            KeyCode::Char('s') => UiAction::OpenSettings,
             KeyCode::Char('m') => UiAction::OpenModelSelection,
             KeyCode::Char('?') => UiAction::ToggleHelp,
             KeyCode::Esc => UiAction::Back,

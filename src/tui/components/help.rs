@@ -9,12 +9,21 @@ use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph, Wrap};
 pub fn render(frame: &mut Frame<'_>, area: Rect, theme: &TuiTheme) {
     let sections: &[(&str, &[(&str, &str)])] = &[
         (
-            "Generation",
+            "Generation & Settings",
             &[
                 ("Enter / g", "Start generation from Overview"),
-                ("r", "Regenerate with optional feedback (or retry)"),
+                (
+                    "s",
+                    "Open Generation Settings (Profile/Style/Strategy/Model)",
+                ),
+                ("p", "Quick-cycle Profile (Simple / Balanced / Quality)"),
+                ("t", "Quick-toggle Style (Detailed / Concise)"),
                 ("m", "Open local model selector"),
-                ("p / P", "Graceful pause / cancel-and-pause"),
+                ("r", "Regenerate with optional feedback (or retry)"),
+                (
+                    "p / P",
+                    "Graceful pause / cancel-and-pause (while generating)",
+                ),
                 ("R", "Open checkpoint recovery screen"),
                 ("d", "Discard selected checkpoint (asks confirm)"),
             ],

@@ -3,8 +3,10 @@
 //! Keeps all state transitions independently testable without an actual TTY,
 //! clipboard manager, GPU, or running Ollama instance.
 
-use crate::generation::{CommitMessageCandidate, GenerationFailure, GenerationResult};
-use crate::policy::ResourceProfile;
+use crate::generation::{
+    CommitMessageCandidate, GenerationFailure, GenerationResult, MessageStyle,
+};
+use crate::policy::{ResourceProfile, WorkloadMode};
 use crate::provider::ProviderEvent;
 use crate::supervisor::{
     CheckpointInspection, ExecutionFailureKind, OperationEvent, OperationEventKind, OperationState,
@@ -16,6 +18,7 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TuiScreen {
     Overview,
+    Settings,
     ModelSelection,
     Recovery,
     ConfirmDiscardCheckpoint,
@@ -252,6 +255,63 @@ pub struct StatusBanner {
     pub message: String,
 }
 
+/// Generation execution strategy selectable in TUI settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TuiStrategy {
+    #[default]
+    Auto,
+    Single,
+    Hierarchical,
+}
+
+impl TuiStrategy {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Single => "Single",
+            Self::Hierarchical => "Hierarchical",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Single,
+            Self::Single => Self::Hierarchical,
+            Self::Hierarchical => Self::Auto,
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            Self::Auto => Self::Hierarchical,
+            Self::Single => Self::Auto,
+            Self::Hierarchical => Self::Single,
+        }
+    }
+}
+
+/// Editable draft inside `TuiScreen::Settings` (never mutates live settings until applied).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenerationSettingsDraft {
+    pub profile: ResourceProfile,
+    pub message_style: MessageStyle,
+    pub strategy: TuiStrategy,
+    pub model: Option<String>,
+    pub workload_mode: WorkloadMode,
+}
+
+impl Default for GenerationSettingsDraft {
+    fn default() -> Self {
+        Self {
+            profile: ResourceProfile::Balanced,
+            message_style: MessageStyle::Detailed,
+            strategy: TuiStrategy::Auto,
+            model: None,
+            workload_mode: WorkloadMode::Standard,
+        }
+    }
+}
+
 /// Pure UI state holding view selection, streaming preview, and authoritative results.
 #[derive(Debug, Clone)]
 pub struct TuiState {
@@ -266,15 +326,26 @@ pub struct TuiState {
     pub profile: ResourceProfile,
     pub default_profile: ResourceProfile,
     pub one_time_profile_override: Option<ResourceProfile>,
-    /// Workload mode governing cumulative budgets (strictly separate from `profile`).
-    pub workload_mode: crate::policy::WorkloadMode,
+    pub message_style: MessageStyle,
+    pub default_message_style: MessageStyle,
+    pub generation_strategy: TuiStrategy,
+    /// Workload mode governing optional cumulative budgets (strictly separate from `profile`).
+    pub workload_mode: WorkloadMode,
+    pub default_workload_mode: WorkloadMode,
     pub approved_workload_envelope: Option<crate::policy::WorkloadEnvelope>,
     pub convention_label: String,
     pub candidate_count: usize,
     pub ollama_available: bool,
     pub ollama_version: Option<String>,
     pub selected_model: Option<String>,
+    pub default_model: Option<String>,
     pub model_pinned_explicitly: bool,
+    pub global_config_path_label: Option<String>,
+
+    // Generation Settings screen draft state.
+    pub settings_cursor: usize,
+    pub settings_draft: GenerationSettingsDraft,
+    pub settings_return_screen: TuiScreen,
 
     // Model selector state.
     pub models: Vec<TuiModelItem>,
@@ -354,14 +425,29 @@ impl TuiState {
             profile,
             default_profile: profile,
             one_time_profile_override: None,
-            workload_mode: crate::policy::WorkloadMode::Standard,
+            message_style: MessageStyle::Detailed,
+            default_message_style: MessageStyle::Detailed,
+            generation_strategy: TuiStrategy::Auto,
+            workload_mode: WorkloadMode::Standard,
+            default_workload_mode: WorkloadMode::Standard,
             approved_workload_envelope: None,
             convention_label,
             candidate_count,
             ollama_available: false,
             ollama_version: None,
+            default_model: selected_model.clone(),
+            settings_draft: GenerationSettingsDraft {
+                profile,
+                message_style: MessageStyle::Detailed,
+                strategy: TuiStrategy::Auto,
+                model: selected_model.clone(),
+                workload_mode: WorkloadMode::Standard,
+            },
             selected_model,
             model_pinned_explicitly,
+            global_config_path_label: None,
+            settings_cursor: 0,
+            settings_return_screen: TuiScreen::Overview,
             models: Vec::new(),
             model_cursor: 0,
             checkpoints: Vec::new(),
@@ -824,6 +910,172 @@ impl TuiState {
             .map(CommitMessageCandidate::effective_message_text)
     }
 
+    /// Open the Generation Settings screen seeded from the current session settings.
+    pub fn open_settings(&mut self) {
+        if self.active_generation {
+            self.set_banner(
+                BannerKind::Warning,
+                "Active generation uses its captured snapshot; settings open after it completes.",
+            );
+            return;
+        }
+        if self.screen != TuiScreen::Settings {
+            self.settings_return_screen = self.screen;
+            self.screen = TuiScreen::Settings;
+        }
+        self.settings_cursor = 0;
+        self.settings_draft = GenerationSettingsDraft {
+            profile: self.profile,
+            message_style: self.message_style,
+            strategy: self.generation_strategy,
+            model: self.selected_model.clone(),
+            workload_mode: self.workload_mode,
+        };
+        self.dirty = true;
+    }
+
+    /// Cancel unsaved edits in Generation Settings and return to the previous screen.
+    pub fn cancel_settings(&mut self) {
+        if self.screen == TuiScreen::Settings {
+            self.screen = self.settings_return_screen;
+            self.dirty = true;
+        }
+    }
+
+    /// Apply draft settings to the current session only (never writes `config.toml`).
+    pub fn apply_settings_session(&mut self) {
+        self.profile = self.settings_draft.profile;
+        self.message_style = self.settings_draft.message_style;
+        self.generation_strategy = self.settings_draft.strategy;
+        self.selected_model = self.settings_draft.model.clone();
+        self.workload_mode = self.settings_draft.workload_mode;
+        self.screen = self.settings_return_screen;
+        self.set_banner(
+            BannerKind::Success,
+            format!(
+                "Session settings updated: {:?} · {:?} · {} (saved defaults unchanged).",
+                self.profile,
+                self.message_style,
+                self.generation_strategy.label(),
+            ),
+        );
+    }
+
+    pub fn settings_move_up(&mut self) {
+        if self.settings_cursor > 0 {
+            self.settings_cursor -= 1;
+            self.dirty = true;
+        }
+    }
+
+    pub fn settings_move_down(&mut self) {
+        if self.settings_cursor < 4 {
+            self.settings_cursor += 1;
+            self.dirty = true;
+        }
+    }
+
+    pub fn settings_cycle(&mut self, forward: bool) {
+        match self.settings_cursor {
+            0 => {
+                self.settings_draft.profile = if forward {
+                    next_profile(self.settings_draft.profile)
+                } else {
+                    prev_profile(self.settings_draft.profile)
+                };
+            }
+            1 => {
+                self.settings_draft.message_style = match self.settings_draft.message_style {
+                    MessageStyle::Detailed => MessageStyle::Concise,
+                    MessageStyle::Concise => MessageStyle::Detailed,
+                };
+            }
+            2 => {
+                self.settings_draft.strategy = if forward {
+                    self.settings_draft.strategy.next()
+                } else {
+                    self.settings_draft.strategy.prev()
+                };
+            }
+            3 => {
+                let mut options: Vec<Option<String>> = vec![None];
+                for m in &self.models {
+                    if m.eligible || !options.iter().any(|o| o.as_deref() == Some(&m.model_id)) {
+                        options.push(Some(m.model_id.clone()));
+                    }
+                }
+                if let Some(cur) = &self.settings_draft.model
+                    && !options.iter().any(|o| o.as_ref() == Some(cur))
+                {
+                    options.push(Some(cur.clone()));
+                }
+                let pos = options
+                    .iter()
+                    .position(|o| o == &self.settings_draft.model)
+                    .unwrap_or(0);
+                let next_pos = if forward {
+                    (pos + 1) % options.len()
+                } else {
+                    (pos + options.len() - 1) % options.len()
+                };
+                self.settings_draft.model = options[next_pos].clone();
+            }
+            4 => {
+                self.settings_draft.workload_mode = match self.settings_draft.workload_mode {
+                    WorkloadMode::Standard => WorkloadMode::Extended,
+                    WorkloadMode::Extended | WorkloadMode::Custom => WorkloadMode::Standard,
+                };
+            }
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    /// Cycle active session profile (`Simple` -> `Balanced` -> `Quality`) without touching disk.
+    pub fn quick_cycle_profile(&mut self) {
+        if self.active_generation {
+            self.set_banner(
+                BannerKind::Warning,
+                "Cannot change profile while generation is active.",
+            );
+            return;
+        }
+        self.profile = next_profile(self.profile);
+        let note = if self.profile == self.default_profile {
+            "matches saved default"
+        } else {
+            "session only — saved default unchanged"
+        };
+        self.set_banner(
+            BannerKind::Info,
+            format!("Profile: {:?} ({note}).", self.profile),
+        );
+    }
+
+    /// Toggle active session message style (`Detailed` <-> `Concise`) without touching disk.
+    pub fn quick_toggle_style(&mut self) {
+        if self.active_generation {
+            self.set_banner(
+                BannerKind::Warning,
+                "Cannot change style while generation is active.",
+            );
+            return;
+        }
+        self.message_style = match self.message_style {
+            MessageStyle::Detailed => MessageStyle::Concise,
+            MessageStyle::Concise => MessageStyle::Detailed,
+        };
+        let note = if self.message_style == self.default_message_style {
+            "matches saved default"
+        } else {
+            "session only — saved default unchanged"
+        };
+        self.set_banner(
+            BannerKind::Info,
+            format!("Style: {:?} ({note}).", self.message_style),
+        );
+    }
+
     /// Open the inline commit-message editor pre-populated with the selected candidate's exact text.
     pub fn open_edit_message(&mut self) -> bool {
         if self.active_generation {
@@ -1266,6 +1518,22 @@ fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
         .nth(char_idx)
         .map(|(i, _)| i)
         .unwrap_or(s.len())
+}
+
+fn next_profile(p: ResourceProfile) -> ResourceProfile {
+    match p {
+        ResourceProfile::Simple => ResourceProfile::Balanced,
+        ResourceProfile::Balanced => ResourceProfile::Quality,
+        ResourceProfile::Quality => ResourceProfile::Simple,
+    }
+}
+
+fn prev_profile(p: ResourceProfile) -> ResourceProfile {
+    match p {
+        ResourceProfile::Simple => ResourceProfile::Quality,
+        ResourceProfile::Balanced => ResourceProfile::Simple,
+        ResourceProfile::Quality => ResourceProfile::Balanced,
+    }
 }
 
 pub fn phase_label(state: OperationState) -> &'static str {

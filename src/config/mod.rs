@@ -304,6 +304,52 @@ pub struct CliOverrides {
     pub approve_extended_workload: bool,
 }
 
+/// Origin of an effective configuration setting for transparent diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum ConfigValueSource {
+    Default,
+    UserConfig,
+    RepoConfig,
+    CliOverride,
+    SessionOverride,
+}
+
+impl ConfigValueSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::UserConfig => "user config",
+            Self::RepoConfig => "repo config",
+            Self::CliOverride => "CLI override",
+            Self::SessionOverride => "session override",
+        }
+    }
+}
+
+/// Source tracking for primary user-configurable generation settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConfigSources {
+    pub profile: ConfigValueSource,
+    pub message_style: ConfigValueSource,
+    pub preferred_model: ConfigValueSource,
+    pub convention: ConfigValueSource,
+    pub candidate_count: ConfigValueSource,
+    pub workload_mode: ConfigValueSource,
+}
+
+impl Default for ConfigSources {
+    fn default() -> Self {
+        Self {
+            profile: ConfigValueSource::Default,
+            message_style: ConfigValueSource::Default,
+            preferred_model: ConfigValueSource::Default,
+            convention: ConfigValueSource::Default,
+            candidate_count: ConfigValueSource::Default,
+            workload_mode: ConfigValueSource::Default,
+        }
+    }
+}
+
 /// Resolved effective configuration ready for application execution.
 #[derive(Debug, Clone)]
 pub struct EffectiveConfig {
@@ -320,6 +366,7 @@ pub struct EffectiveConfig {
     pub convention_rules: CommitConventionRules,
     pub generation_options: GenerationOptions,
     pub policy_inputs: EffectivePolicyInputs,
+    pub sources: ConfigSources,
     pub global_config_path: Option<PathBuf>,
     pub repo_config_path: Option<PathBuf>,
     pub warnings: Vec<String>,
@@ -348,6 +395,7 @@ pub struct SanitizedConfigView {
     pub include_body: bool,
     pub allow_remote_endpoint: bool,
     pub require_secret_scan: bool,
+    pub sources: ConfigSources,
     pub global_config_path: Option<String>,
     pub repo_config_path: Option<String>,
     pub warnings: Vec<String>,
@@ -396,6 +444,7 @@ impl EffectiveConfig {
             include_body: self.generation_options.include_body,
             allow_remote_endpoint: resolved_remote,
             require_secret_scan: resolved_scan,
+            sources: self.sources.clone(),
             global_config_path: self
                 .global_config_path
                 .as_ref()
@@ -622,8 +671,41 @@ pub fn resolve_effective_config(
     hard_limits: HardSafetyLimits,
 ) -> Result<EffectiveConfig, ConfigError> {
     let mut warnings = Vec::new();
+    let has_global = global.is_some();
     let base = global.unwrap_or_default();
     validate_global_config(&base)?;
+    let mut sources = ConfigSources {
+        profile: if has_global {
+            ConfigValueSource::UserConfig
+        } else {
+            ConfigValueSource::Default
+        },
+        message_style: if has_global {
+            ConfigValueSource::UserConfig
+        } else {
+            ConfigValueSource::Default
+        },
+        preferred_model: if has_global && base.provider.preferred_model.is_some() {
+            ConfigValueSource::UserConfig
+        } else {
+            ConfigValueSource::Default
+        },
+        convention: if has_global {
+            ConfigValueSource::UserConfig
+        } else {
+            ConfigValueSource::Default
+        },
+        candidate_count: if has_global {
+            ConfigValueSource::UserConfig
+        } else {
+            ConfigValueSource::Default
+        },
+        workload_mode: if has_global {
+            ConfigValueSource::UserConfig
+        } else {
+            ConfigValueSource::Default
+        },
+    };
 
     let (repo_path, repo_cfg) = match repo {
         Some((p, c)) => (Some(p), Some(c)),
@@ -636,9 +718,11 @@ pub fn resolve_effective_config(
         && let Some(r_conv) = &rc.convention
     {
         rules = r_conv.to_rules();
+        sources.convention = ConfigValueSource::RepoConfig;
     }
     if let Some(cli_conv) = cli.convention {
         rules.convention = cli_conv;
+        sources.convention = ConfigValueSource::CliOverride;
     }
 
     // Generation options (`MessageStyle` is independent of resource profiles and conventions).
@@ -655,9 +739,11 @@ pub fn resolve_effective_config(
     {
         if let Some(c) = rg.candidate_count {
             gen_opts.candidate_count = c;
+            sources.candidate_count = ConfigValueSource::RepoConfig;
         }
         if let Some(s) = rg.style {
             gen_opts.message_style = s;
+            sources.message_style = ConfigValueSource::RepoConfig;
         }
         if let Some(b) = rg.include_body {
             gen_opts.include_body = b;
@@ -671,9 +757,11 @@ pub fn resolve_effective_config(
     }
     if let Some(c) = cli.candidate_count {
         gen_opts.candidate_count = c;
+        sources.candidate_count = ConfigValueSource::CliOverride;
     }
     if let Some(s) = cli.message_style {
         gen_opts.message_style = s;
+        sources.message_style = ConfigValueSource::CliOverride;
     }
     if let Some(ctx) = &cli.developer_context {
         gen_opts.developer_context = Some(ctx.clone());
@@ -687,14 +775,23 @@ pub fn resolve_effective_config(
     }
 
     // Preferred model: CLI > repo > global.
-    let preferred_model = cli
-        .model
-        .clone()
-        .or_else(|| repo_cfg.as_ref().and_then(|r| r.preferred_model.clone()))
-        .or_else(|| base.provider.preferred_model.clone());
+    let preferred_model = if let Some(m) = &cli.model {
+        sources.preferred_model = ConfigValueSource::CliOverride;
+        Some(m.clone())
+    } else if let Some(m) = repo_cfg.as_ref().and_then(|r| r.preferred_model.clone()) {
+        sources.preferred_model = ConfigValueSource::RepoConfig;
+        Some(m)
+    } else {
+        base.provider.preferred_model.clone()
+    };
 
     // Build layered PolicyPreferences (strict safety precedence enforced by policy evaluator).
-    let global_profile = cli.profile.unwrap_or(base.profile);
+    let global_profile = if let Some(p) = cli.profile {
+        sources.profile = ConfigValueSource::CliOverride;
+        p
+    } else {
+        base.profile
+    };
     let global_prefs = base.limits.to_policy_prefs(Some(global_profile));
     let repo_prefs = repo_cfg
         .as_ref()
@@ -740,7 +837,10 @@ pub fn resolve_effective_config(
     }
 
     let effective_profile = match repo_prefs.profile {
-        Some(rp) if profile_weight(rp) < profile_weight(global_profile) => rp,
+        Some(rp) if profile_weight(rp) < profile_weight(global_profile) => {
+            sources.profile = ConfigValueSource::RepoConfig;
+            rp
+        }
         Some(rp) if profile_weight(rp) > profile_weight(global_profile) => {
             warnings.push(format!(
                 "repository profile {:?} ignored because it exceeds global/CLI profile {:?}",
@@ -752,7 +852,12 @@ pub fn resolve_effective_config(
     };
 
     // Resolve independent workload policy (`Standard` default; `.commit.toml` may only tighten).
-    let base_mode = cli.workload_mode.unwrap_or(base.workload.mode);
+    let base_mode = if let Some(m) = cli.workload_mode {
+        sources.workload_mode = ConfigValueSource::CliOverride;
+        m
+    } else {
+        base.workload.mode
+    };
     let mut workload_mode = base_mode;
     if let Some(rc) = &repo_cfg
         && let Some(rw) = &rc.workload
@@ -765,6 +870,7 @@ pub fn resolve_effective_config(
             );
         } else if rm == WorkloadMode::Standard && cli.workload_mode.is_none() {
             workload_mode = WorkloadMode::Standard;
+            sources.workload_mode = ConfigValueSource::RepoConfig;
         }
     }
     let workload_overrides = match workload_mode {
@@ -835,6 +941,7 @@ pub fn resolve_effective_config(
         convention_rules: rules,
         generation_options: gen_opts,
         policy_inputs,
+        sources,
         global_config_path: global_path,
         repo_config_path: repo_path,
         warnings,
@@ -884,6 +991,103 @@ fn validate_global_config(cfg: &GlobalConfig) -> Result<(), ConfigError> {
         ));
     }
     Ok(())
+}
+
+/// Update one supported global configuration preference by key/value name.
+///
+/// Produces clear, actionable errors listing allowed values for invalid keys or values.
+pub fn set_global_config_value(
+    cfg: &mut GlobalConfig,
+    key: &str,
+    value: &str,
+) -> Result<String, ConfigError> {
+    let norm_key = key.trim().to_ascii_lowercase();
+    let trimmed = value.trim();
+    match norm_key.as_str() {
+        "profile" => {
+            let parsed = match trimmed.to_ascii_lowercase().as_str() {
+                "simple" => ResourceProfile::Simple,
+                "balanced" => ResourceProfile::Balanced,
+                "quality" => ResourceProfile::Quality,
+                _ => {
+                    return Err(ConfigError::InvalidValue(format!(
+                        "invalid profile '{trimmed}'; supported values: simple, balanced, quality"
+                    )));
+                }
+            };
+            cfg.profile = parsed;
+            Ok(format!("profile = {parsed:?}"))
+        }
+        "style" | "message_style" => {
+            let parsed = match trimmed.to_ascii_lowercase().as_str() {
+                "detailed" => MessageStyle::Detailed,
+                "concise" => MessageStyle::Concise,
+                _ => {
+                    return Err(ConfigError::InvalidValue(format!(
+                        "invalid style '{trimmed}'; supported values: detailed, concise"
+                    )));
+                }
+            };
+            cfg.generation.style = parsed;
+            Ok(format!("style = {parsed:?}"))
+        }
+        "model" | "preferred_model" => {
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("none")
+                || trimmed.eq_ignore_ascii_case("auto")
+            {
+                cfg.provider.preferred_model = None;
+                Ok("preferred_model = (auto/select)".to_string())
+            } else {
+                cfg.provider.preferred_model = Some(trimmed.to_string());
+                Ok(format!("preferred_model = {trimmed}"))
+            }
+        }
+        "convention" => {
+            let parsed = match trimmed.to_ascii_lowercase().as_str() {
+                "conventional" | "conventionalcommits" => CommitConvention::ConventionalCommits,
+                "custom" => CommitConvention::Custom,
+                _ => {
+                    return Err(ConfigError::InvalidValue(format!(
+                        "invalid convention '{trimmed}'; supported values: conventional, custom"
+                    )));
+                }
+            };
+            cfg.convention.convention = parsed;
+            Ok(format!("convention = {parsed:?}"))
+        }
+        "count" | "candidate_count" => {
+            let n: usize = trimmed.parse().map_err(|_| {
+                ConfigError::InvalidValue(format!(
+                    "invalid count '{trimmed}'; expected an integer between 1 and {MAX_CANDIDATE_COUNT}"
+                ))
+            })?;
+            if n == 0 || n > MAX_CANDIDATE_COUNT {
+                return Err(ConfigError::InvalidValue(format!(
+                    "invalid count '{n}'; expected an integer between 1 and {MAX_CANDIDATE_COUNT}"
+                )));
+            }
+            cfg.generation.candidate_count = n;
+            Ok(format!("candidate_count = {n}"))
+        }
+        "workload" | "workload_mode" => {
+            let parsed = match trimmed.to_ascii_lowercase().as_str() {
+                "standard" => WorkloadMode::Standard,
+                "extended" => WorkloadMode::Extended,
+                "custom" => WorkloadMode::Custom,
+                _ => {
+                    return Err(ConfigError::InvalidValue(format!(
+                        "invalid workload '{trimmed}'; supported values: standard, extended, custom"
+                    )));
+                }
+            };
+            cfg.workload.mode = parsed;
+            Ok(format!("workload.mode = {parsed:?}"))
+        }
+        _ => Err(ConfigError::InvalidValue(format!(
+            "unknown setting '{key}'; supported keys: profile, style, model, convention, count, workload"
+        ))),
+    }
 }
 
 fn profile_weight(p: ResourceProfile) -> u8 {

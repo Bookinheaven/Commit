@@ -569,3 +569,103 @@ async fn test_optional_real_ollama_cli_smoke() {
     );
     let _ = fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn config_set_validates_values_persists_and_tracks_sources() {
+    use commit::config::{ConfigValueSource, set_global_config_value};
+    use commit::generation::MessageStyle;
+
+    // 1. Default provenance.
+    let eff_def = resolve_effective_config(
+        None,
+        None,
+        None,
+        &CliOverrides::default(),
+        HardSafetyLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(eff_def.sources.profile, ConfigValueSource::Default);
+    assert_eq!(eff_def.sources.message_style, ConfigValueSource::Default);
+    assert_eq!(eff_def.sources.preferred_model, ConfigValueSource::Default);
+
+    // 2. set_global_config_value accepts valid keys/values and rejects invalid ones clearly.
+    let mut cfg = GlobalConfig::default();
+    set_global_config_value(&mut cfg, "profile", "quality").unwrap();
+    set_global_config_value(&mut cfg, "style", "concise").unwrap();
+    set_global_config_value(&mut cfg, "model", "qwen2.5-coder:3b").unwrap();
+    set_global_config_value(&mut cfg, "count", "2").unwrap();
+    assert_eq!(cfg.profile, ResourceProfile::Quality);
+    assert_eq!(cfg.generation.style, MessageStyle::Concise);
+    assert_eq!(
+        cfg.provider.preferred_model.as_deref(),
+        Some("qwen2.5-coder:3b")
+    );
+    assert_eq!(cfg.generation.candidate_count, 2);
+
+    let err_p = set_global_config_value(&mut cfg, "profile", "turbo").unwrap_err();
+    assert!(err_p.to_string().contains("simple, balanced, quality"));
+    let err_s = set_global_config_value(&mut cfg, "style", "verbose").unwrap_err();
+    assert!(err_s.to_string().contains("detailed, concise"));
+    let err_k = set_global_config_value(&mut cfg, "bogus", "x").unwrap_err();
+    assert!(err_k.to_string().contains("unknown setting"));
+
+    // 3. Atomic persist + reload preserves saved user defaults and reports UserConfig source.
+    let dir = std::env::temp_dir().join(format!(
+        "commit_cfg_set_{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let path = dir.join("config.toml");
+    save_global_config(&path, &cfg, false).unwrap();
+    let reloaded = load_global_config(&path).unwrap().unwrap();
+    assert_eq!(reloaded.profile, ResourceProfile::Quality);
+    assert_eq!(reloaded.generation.style, MessageStyle::Concise);
+
+    // 4. CLI overrides take precedence without altering persisted file.
+    let eff_cli = resolve_effective_config(
+        Some(reloaded),
+        Some(path.clone()),
+        None,
+        &CliOverrides {
+            profile: Some(ResourceProfile::Simple),
+            message_style: Some(MessageStyle::Detailed),
+            ..Default::default()
+        },
+        HardSafetyLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(eff_cli.profile, ResourceProfile::Simple);
+    assert_eq!(eff_cli.sources.profile, ConfigValueSource::CliOverride);
+    assert_eq!(
+        eff_cli.generation_options.message_style,
+        MessageStyle::Detailed
+    );
+    assert_eq!(
+        eff_cli.sources.message_style,
+        ConfigValueSource::CliOverride
+    );
+    assert_eq!(
+        eff_cli.sources.preferred_model,
+        ConfigValueSource::UserConfig
+    );
+
+    let show_txt = run_config_show(&eff_cli, OutputFormat::Text);
+    assert!(show_txt.stdout.contains("[CLI override]"));
+    assert!(show_txt.stdout.contains("[user config]"));
+    assert!(show_txt.stdout.contains("style:"));
+
+    let show_json = run_config_show(&eff_cli, OutputFormat::Json);
+    let parsed: serde_json::Value = serde_json::from_str(&show_json.stdout).unwrap();
+    assert_eq!(parsed["sources"]["profile"], "CliOverride");
+    assert_eq!(parsed["sources"]["message_style"], "CliOverride");
+    assert_eq!(parsed["sources"]["preferred_model"], "UserConfig");
+
+    // Persisted file remains unchanged after CLI overrides.
+    let after = load_global_config(&path).unwrap().unwrap();
+    assert_eq!(after.profile, ResourceProfile::Quality);
+    assert_eq!(after.generation.style, MessageStyle::Concise);
+
+    let _ = fs::remove_dir_all(&dir);
+}

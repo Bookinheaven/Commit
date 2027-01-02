@@ -5014,3 +5014,57 @@ fn tui_diagnostics_headlines_input_budget_instead_of_unit_limit() {
     );
     assert!(text.contains("Exceeds input (300000 > 65536)"));
 }
+
+#[tokio::test]
+async fn hierarchical_generation_respects_concise_message_style() {
+    let dir = make_temp_dir("hier_concise_style");
+    run_git(&dir, &["init", "-b", "main"]);
+    run_git(&dir, &["config", "user.name", "Test"]);
+    run_git(&dir, &["config", "user.email", "t@example.com"]);
+    fs::create_dir_all(dir.join("src/a")).unwrap();
+    fs::create_dir_all(dir.join("src/b")).unwrap();
+    fs::write(dir.join("src/a/lib.rs"), "pub fn a() -> u32 { 1 }\n").unwrap();
+    fs::write(dir.join("src/b/lib.rs"), "pub fn b() -> u32 { 2 }\n").unwrap();
+    run_git(&dir, &["add", "."]);
+    run_git(&dir, &["commit", "-m", "init"]);
+    fs::write(dir.join("src/a/lib.rs"), "pub fn a() -> u32 { 10 }\n").unwrap();
+    fs::write(dir.join("src/b/lib.rs"), "pub fn b() -> u32 { 20 }\n").unwrap();
+    run_git(&dir, &["add", "."]);
+
+    let svc = HierarchicalAnalysisService::new(
+        SubprocessGitBackend,
+        MockHierProvider::new(vec!["m-local".to_string()]),
+        ResourceMonitor::new(ConfigurableProbe::normal()),
+        None,
+    );
+    let req = HierarchicalAnalysisRequest {
+        operation_id: "op-hier-concise".to_string(),
+        model_id: "m-local".to_string(),
+        convention_rules: CommitConventionRules::default(),
+        options: GenerationOptions {
+            message_style: commit::generation::MessageStyle::Concise,
+            ..Default::default()
+        },
+        limits: HierarchicalBudgetLimits::for_profile(ResourceProfile::Balanced),
+        policy_inputs: EffectivePolicyInputs::default(),
+    };
+    let res = svc
+        .execute(&dir, &req, &ExecutionControls::new(), fixed_time())
+        .await;
+    assert_eq!(res.final_state, OperationState::Completed);
+    let cand = &res.final_generation.unwrap().candidates[0];
+    let body = cand.message.body.as_ref().expect("concise overview kept");
+    assert_eq!(
+        body.paragraphs.len(),
+        1,
+        "Concise hierarchical output must NOT append verbose bullet paragraph: {:?}",
+        body.paragraphs
+    );
+    assert!(
+        !body.as_text().contains("\n- "),
+        "Concise hierarchical output should omit bullet list: {}",
+        body.as_text()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

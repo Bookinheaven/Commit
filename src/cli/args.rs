@@ -102,7 +102,8 @@ pub(crate) enum StrategyArg {
 #[command(
     name = "commit",
     version,
-    about = "Local-first AI Git commit assistant"
+    about = "Local-first AI Git commit assistant",
+    after_help = "Examples:\n  commit tui\n  commit generate -p quality -s concise\n  commit generate -p simple -m qwen2.5-coder:3b\n  commit config show\n  commit config set profile quality\n  commit config set style concise\n  commit doctor"
 )]
 pub(crate) struct Cli {
     #[command(subcommand)]
@@ -118,15 +119,18 @@ pub(crate) enum Commands {
         path: PathBuf,
     },
     /// Generate commit-message candidate(s) from staged changes without committing.
+    #[command(
+        after_help = "Examples:\n  commit generate\n  commit generate -p quality -s concise\n  commit generate -p simple -m qwen2.5-coder:3b\n  commit generate --strategy hierarchical --dry-run-plan"
+    )]
     Generate {
         /// Path inside the target Git repository.
         #[arg(long, default_value = ".")]
         path: PathBuf,
         /// Explicitly pin a local model identifier.
-        #[arg(long)]
+        #[arg(short = 'm', long)]
         model: Option<String>,
         /// Resource profile controlling analysis depth and per-request effort (not max repo size).
-        #[arg(long, value_enum)]
+        #[arg(short = 'p', long, value_enum)]
         profile: Option<ProfileArg>,
         /// Optional operational budget mode (`standard` = adaptive, no arbitrary cumulative limit; `extended`/`custom` = explicit finite session budgets).
         #[arg(long, value_enum)]
@@ -150,7 +154,7 @@ pub(crate) enum Commands {
         #[arg(long)]
         max_workload_batches: Option<usize>,
         /// Number of sequential candidates to generate (1-5).
-        #[arg(long)]
+        #[arg(short = 'n', long)]
         count: Option<usize>,
         /// Optional developer-supplied context note.
         #[arg(long)]
@@ -159,7 +163,7 @@ pub(crate) enum Commands {
         #[arg(long, value_enum)]
         convention: Option<ConventionArg>,
         /// Commit message detail style (default: detailed).
-        #[arg(long, value_enum)]
+        #[arg(short = 's', long, value_enum)]
         style: Option<StyleArg>,
         /// Execution strategy (default: auto, matching `--dry-run-plan`).
         #[arg(long, value_enum, default_value_t = StrategyArg::Auto)]
@@ -297,8 +301,15 @@ pub(crate) enum GitCommands {
 
 #[derive(Subcommand)]
 pub(crate) enum ConfigCommands {
-    /// Display sanitized effective configuration.
+    /// Display sanitized effective configuration and the source of each setting.
     Show,
+    /// Save a supported user default preference (`profile`, `style`, `model`, `convention`, `count`, `workload`).
+    Set {
+        /// Setting key (`profile`, `style`, `model`, `convention`, `count`, `workload`).
+        key: String,
+        /// New value for the setting.
+        value: String,
+    },
     /// Write a default global configuration file safely.
     Init {
         /// Overwrite an existing configuration file.

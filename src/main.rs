@@ -129,6 +129,48 @@ async fn async_main(cli: Cli) -> CliOutcome {
                     },
                 }
             }
+            ConfigCommands::Set { key, value } => {
+                let Some(cfg_path) = default_global_config_path() else {
+                    return CliOutcome {
+                        exit_code: AppExitCode::UsageOrConfigError,
+                        stdout: String::new(),
+                        stderr: "Error: could not determine platform config directory\n"
+                            .to_string(),
+                    };
+                };
+                let mut cfg = match commit::config::load_global_config(&cfg_path) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => GlobalConfig::default(),
+                    Err(err) => {
+                        return CliOutcome {
+                            exit_code: AppExitCode::UsageOrConfigError,
+                            stdout: String::new(),
+                            stderr: format!(
+                                "Error: could not load existing config before updating: {err}\n"
+                            ),
+                        };
+                    }
+                };
+                match commit::config::set_global_config_value(&mut cfg, &key, &value) {
+                    Ok(summary) => match save_global_config(&cfg_path, &cfg, true) {
+                        Ok(()) => CliOutcome {
+                            exit_code: AppExitCode::Success,
+                            stdout: format!("Saved {summary} to {}\n", cfg_path.display()),
+                            stderr: String::new(),
+                        },
+                        Err(err) => CliOutcome {
+                            exit_code: AppExitCode::UsageOrConfigError,
+                            stdout: String::new(),
+                            stderr: format!("Error: failed to save config: {err}\n"),
+                        },
+                    },
+                    Err(err) => CliOutcome {
+                        exit_code: AppExitCode::UsageOrConfigError,
+                        stdout: String::new(),
+                        stderr: format!("Error: {err}\n"),
+                    },
+                }
+            }
             ConfigCommands::Init { force } => {
                 let Some(cfg_path) = default_global_config_path() else {
                     return CliOutcome {

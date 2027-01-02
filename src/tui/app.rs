@@ -61,6 +61,15 @@ pub async fn run_tui(repo_path: &Path, effective_cfg: &EffectiveConfig) -> io::R
         effective_cfg.generation_options.candidate_count,
         effective_cfg.preferred_model.clone(),
     );
+    state.message_style = effective_cfg.generation_options.message_style;
+    state.default_message_style = effective_cfg.generation_options.message_style;
+    state.workload_mode = effective_cfg.workload.mode;
+    state.default_workload_mode = effective_cfg.workload.mode;
+    state.global_config_path_label = effective_cfg
+        .global_config_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .or_else(|| crate::config::default_global_config_path().map(|p| p.display().to_string()));
 
     // One-shot initial checkpoint discovery (no background polling).
     if let Some(store) = &checkpoint_store {
@@ -261,8 +270,20 @@ fn handle_ui_action<C: ClipboardBackend>(
 ) {
     match action {
         UiAction::None => {}
-        UiAction::MoveUp => state.move_up(),
-        UiAction::MoveDown => state.move_down(),
+        UiAction::MoveUp => {
+            if state.screen == TuiScreen::Settings {
+                state.settings_move_up();
+            } else {
+                state.move_up();
+            }
+        }
+        UiAction::MoveDown => {
+            if state.screen == TuiScreen::Settings {
+                state.settings_move_down();
+            } else {
+                state.move_down();
+            }
+        }
         UiAction::ScrollDetailUp => state.scroll_detail_up(4),
         UiAction::ScrollDetailDown => state.scroll_detail_down(4),
         UiAction::ToggleHelp => {
@@ -273,6 +294,66 @@ fn handle_ui_action<C: ClipboardBackend>(
             }
         }
         UiAction::OpenModelSelection => state.open_model_selection(),
+        UiAction::OpenSettings => state.open_settings(),
+        UiAction::QuickCycleProfile => state.quick_cycle_profile(),
+        UiAction::QuickToggleStyle => state.quick_toggle_style(),
+        UiAction::SettingsPrev => state.settings_cycle(false),
+        UiAction::SettingsNext => state.settings_cycle(true),
+        UiAction::ApplySettingsSession => state.apply_settings_session(),
+        UiAction::CancelSettings => state.cancel_settings(),
+        UiAction::SaveSettingsDefault => {
+            let Some(cfg_path) = crate::config::default_global_config_path() else {
+                state.set_banner(
+                    BannerKind::Error,
+                    "Could not determine platform config directory to save defaults.",
+                );
+                return;
+            };
+            let mut global_cfg = match crate::config::load_global_config(&cfg_path) {
+                Ok(Some(c)) => c,
+                Ok(None) => crate::config::GlobalConfig::default(),
+                Err(err) => {
+                    state.set_banner(
+                        BannerKind::Error,
+                        format!("Could not load existing config (not overwritten): {err}"),
+                    );
+                    return;
+                }
+            };
+            let draft = state.settings_draft.clone();
+            global_cfg.profile = draft.profile;
+            global_cfg.generation.style = draft.message_style;
+            global_cfg.provider.preferred_model = draft.model.clone();
+            global_cfg.workload.mode = draft.workload_mode;
+            match crate::config::save_global_config(&cfg_path, &global_cfg, true) {
+                Ok(()) => {
+                    state.default_profile = draft.profile;
+                    state.default_message_style = draft.message_style;
+                    state.default_model = draft.model.clone();
+                    state.default_workload_mode = draft.workload_mode;
+                    state.profile = draft.profile;
+                    state.message_style = draft.message_style;
+                    state.generation_strategy = draft.strategy;
+                    state.selected_model = draft.model;
+                    state.workload_mode = draft.workload_mode;
+                    state.global_config_path_label = Some(cfg_path.display().to_string());
+                    state.screen = state.settings_return_screen;
+                    state.set_banner(
+                        BannerKind::Success,
+                        format!(
+                            "Saved defaults ({:?} · {:?} · {:?}) to {}.",
+                            state.default_profile,
+                            state.default_message_style,
+                            state.default_workload_mode,
+                            cfg_path.display()
+                        ),
+                    );
+                }
+                Err(err) => {
+                    state.set_banner(BannerKind::Error, format!("Failed to save defaults: {err}"));
+                }
+            }
+        }
         UiAction::OpenRecovery => {
             state.repo = load_repo_summary(&SubprocessGitBackend, repo_path);
             let items = checkpoint_store
@@ -778,9 +859,8 @@ fn handle_ui_action<C: ClipboardBackend>(
                 );
                 Some(next_profile)
             } else {
-                // Restore default profile on normal retries/new runs (one-time override only).
+                // Keep active session profile chosen via Settings or quick toggle (`p`).
                 state.one_time_profile_override = None;
-                state.profile = state.default_profile;
                 None
             };
             // From Review, pressing `r` opens optional multiline feedback entry first.
@@ -817,10 +897,13 @@ fn handle_ui_action<C: ClipboardBackend>(
             };
 
             let mut cfg = effective_cfg.clone();
-            if let Some(override_profile) = one_time_override {
-                cfg.profile = override_profile;
-                cfg.policy_inputs.global_prefs.profile = Some(override_profile);
-            }
+            // Always snapshot the user's current session settings before spawning so changing
+            // settings later can never mutate an in-flight generation operation.
+            cfg.profile = one_time_override.unwrap_or(state.profile);
+            cfg.policy_inputs.global_prefs.profile = Some(cfg.profile);
+            cfg.generation_options.message_style = state.message_style;
+            cfg.preferred_model = state.selected_model.clone();
+            let chosen_strategy = state.generation_strategy;
             if let Some(env) = approved_extended_env {
                 cfg.workload = crate::policy::ResolvedWorkloadLimits {
                     mode: env.mode,
@@ -903,35 +986,44 @@ fn handle_ui_action<C: ClipboardBackend>(
                         .unwrap_or(Duration::ZERO)
                         .as_millis()
                 );
-                // Consult the shared dry-run planner for initial generations (feedback
-                // regeneration remains focused single-pass revision).
-                let use_hierarchical =
-                    if cfg.generation_options.revision.is_none() && cfg.preferred_model.is_some() {
-                        match crate::app::plan_generation_strategy(
-                            &SubprocessGitBackend,
-                            Some(&provider),
-                            LocalSystemProbe,
-                            &repo_buf,
-                            &cfg,
-                            &controls_bg.operation_token(),
-                            now,
-                        )
-                        .await
-                        {
-                            Ok(p) => p.strategy
-                                == crate::hierarchical::ProcessingStrategy::HierarchicalSequential,
-                            Err(err) => {
-                                let _ = res_tx.send(make_init_error_result(
-                                    &op_id,
-                                    cfg.generation_options.candidate_count,
-                                    format!("generation planning failed: {err}"),
-                                ));
-                                return;
+                // Respect explicit TUI strategy selection (Single / Hierarchical) or consult the
+                // shared dry-run planner for Auto. Feedback revisions stay focused single-pass.
+                let use_hierarchical = if cfg.generation_options.revision.is_some()
+                    || cfg.preferred_model.is_none()
+                {
+                    false
+                } else {
+                    match chosen_strategy {
+                        crate::tui::state::TuiStrategy::Single => false,
+                        crate::tui::state::TuiStrategy::Hierarchical => true,
+                        crate::tui::state::TuiStrategy::Auto => {
+                            match crate::app::plan_generation_strategy(
+                                &SubprocessGitBackend,
+                                Some(&provider),
+                                LocalSystemProbe,
+                                &repo_buf,
+                                &cfg,
+                                &controls_bg.operation_token(),
+                                now,
+                            )
+                            .await
+                            {
+                                Ok(p) => {
+                                    p.strategy
+                                        == crate::hierarchical::ProcessingStrategy::HierarchicalSequential
+                                }
+                                Err(err) => {
+                                    let _ = res_tx.send(make_init_error_result(
+                                        &op_id,
+                                        cfg.generation_options.candidate_count,
+                                        format!("generation planning failed: {err}"),
+                                    ));
+                                    return;
+                                }
                             }
                         }
-                    } else {
-                        false
-                    };
+                    }
+                };
 
                 let result = if use_hierarchical {
                     let model_id = cfg.preferred_model.clone().unwrap_or_default();

@@ -8,4 +8,5 @@ pub mod generation;
 pub mod git_workflow;
 pub mod header;
 pub mod help;
+pub mod settings;
 pub mod status;

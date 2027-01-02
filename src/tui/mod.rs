@@ -10,11 +10,12 @@ pub mod terminal;
 pub mod theme;
 pub mod ui;
 
-pub use app::{handle_feedback_key, load_repo_summary, run_tui};
+pub use app::{handle_edit_message_key, handle_feedback_key, load_repo_summary, run_tui};
 pub use clipboard::{ArboardClipboard, ClipboardBackend};
 pub use input::{UiAction, map_key_event};
 pub use state::{
-    BannerKind, StatusBanner, TuiModelItem, TuiRepoSummary, TuiScreen, TuiState, phase_label,
+    BannerKind, GenerationSettingsDraft, StatusBanner, TuiModelItem, TuiRepoSummary, TuiScreen,
+    TuiState, TuiStrategy, phase_label,
 };
 pub use terminal::{CleanupTracker, TerminalGuard, restore_terminal_best_effort};
 pub use theme::TuiTheme;
