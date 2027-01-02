@@ -498,6 +498,23 @@ fn handle_ui_action<C: ClipboardBackend>(
                 }
             }
         }
+        UiAction::ToggleValidationDetails => state.toggle_validation_details(),
+        UiAction::ToggleRevisionHistory => {
+            let total = state.candidates.len();
+            state.toggle_revision_history();
+            let hidden = state.hidden_revision_count();
+            if state.show_revision_history {
+                state.set_banner(
+                    BannerKind::Info,
+                    format!("Showing full revision history ({total} candidate(s))."),
+                );
+            } else if hidden > 0 {
+                state.set_banner(
+                    BannerKind::Info,
+                    format!("Collapsed {hidden} earlier revision(s). Press h to expand."),
+                );
+            }
+        }
         UiAction::RequestGitCommit | UiAction::RequestGitCommitPush => {
             if state.active_generation {
                 return;
@@ -525,7 +542,19 @@ fn handle_ui_action<C: ClipboardBackend>(
                 },
             ) {
                 Ok(plan) => {
-                    let preview = crate::git_workflow::build_preview(&plan);
+                    let mut preview = crate::git_workflow::build_preview(&plan);
+                    // Preserve candidate quality warnings visibly on the Git confirmation screen
+                    // so explicit acceptance never hides advisories from the developer.
+                    let has_warnings = !cand.validation.warnings.is_empty();
+                    if has_warnings {
+                        preview.warnings.push(format!(
+                            "Accepting candidate message despite {} quality warning(s):",
+                            cand.validation.warnings.len()
+                        ));
+                        for w in &cand.validation.warnings {
+                            preview.warnings.push(format!("[{}] {}", w.code, w.message));
+                        }
+                    }
                     state.git_pending_plan = Some(plan);
                     state.git_preview = Some(preview);
                     state.git_last_result = None;
@@ -533,6 +562,8 @@ fn handle_ui_action<C: ClipboardBackend>(
                     state.screen = TuiScreen::GitPreview;
                     state.current_phase = if push_after {
                         "Confirm commit (1/2)".to_string()
+                    } else if has_warnings {
+                        "Confirm commit (with warnings)".to_string()
                     } else {
                         "Confirm commit".to_string()
                     };
@@ -899,7 +930,8 @@ fn handle_ui_action<C: ClipboardBackend>(
                         provider,
                         crate::environment::ResourceMonitor::new(LocalSystemProbe),
                         store_opt,
-                    );
+                    )
+                    .with_event_sender(ev_tx);
                     let h_limits =
                         crate::hierarchical::HierarchicalBudgetLimits::for_profile_and_workload(
                             cfg.profile,
@@ -1159,33 +1191,28 @@ fn scan_checkpoints(
         .collect()
 }
 
-/// Enforce the candidate quality gate before allowing a generated candidate
+/// Enforce structural/integrity validity before allowing a generated candidate
 /// into the human-approved Git commit preview workflow.
 ///
-/// Advisory warnings (`CleanWithAdvisories`) remain permitted; `Invalid` and
-/// `NeedsRevision` candidates must be revised before committing via the TUI
-/// (manual copy with `c` remains available).
+/// Quality and stylistic warnings (`ReadyWithWarnings` and `RevisionSuggested`)
+/// are strictly advisory and NEVER block human acceptance. Only genuine structural
+/// or integrity failures (`Invalid`) prevent committing. Git preconditions (staged
+/// snapshot, unmerged files, approval fingerprint) remain enforced separately by
+/// `git_workflow`.
 pub fn check_candidate_commit_gate(
     cand: &crate::generation::CommitMessageCandidate,
 ) -> Result<(), String> {
-    if cand.validation.status == ValidationStatus::Invalid {
+    if !cand.validation.is_acceptable() {
         return Err(
             "Cannot commit an invalid candidate — press r to revise with feedback (or c to copy manually)."
                 .to_string(),
         );
     }
-    if cand.validation.needs_revision() {
-        let codes: Vec<&str> = cand
-            .validation
-            .quality_gate_blocking_warnings()
-            .iter()
-            .map(|w| w.code)
-            .take(2)
-            .collect();
-        return Err(format!(
-            "Candidate requires revision [{}] — press r to revise before committing (or c to copy manually).",
-            codes.join(", ")
-        ));
+    if cand.message.format_plain().trim().is_empty() {
+        return Err(
+            "Cannot commit an empty candidate message — press r to revise with feedback."
+                .to_string(),
+        );
     }
     Ok(())
 }

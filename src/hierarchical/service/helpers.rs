@@ -3,10 +3,115 @@
 use super::HierarchicalAnalysisRequest;
 use crate::hierarchical::model::{AnalysisCoverageReport, HierarchicalExecutionResult};
 use crate::policy::ResourcePressureLevel;
-use crate::provider::{AiProvider, ProviderRequest};
-use crate::supervisor::{ExecutionFailureKind, OperationState};
+use crate::provider::{AiProvider, ProviderEvent, ProviderRequest, ProviderUsage};
+use crate::supervisor::{ExecutionFailureKind, OperationEvent, OperationEventKind, OperationState};
 use std::collections::BTreeSet;
+use std::time::SystemTime;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+pub(super) fn emit_hier_event(
+    tx: Option<&mpsc::Sender<OperationEvent>>,
+    operation_id: &str,
+    stage_id: Option<usize>,
+    kind: OperationEventKind,
+) {
+    if let Some(sender) = tx {
+        let _ = sender.try_send(OperationEvent {
+            operation_id: operation_id.to_string(),
+            timestamp: SystemTime::now(),
+            stage_id,
+            kind,
+        });
+    }
+}
+
+pub(super) fn emit_hier_phase(
+    tx: Option<&mpsc::Sender<OperationEvent>>,
+    operation_id: &str,
+    to: OperationState,
+    detail: impl Into<String>,
+) {
+    emit_hier_event(
+        tx,
+        operation_id,
+        None,
+        OperationEventKind::OperationStateChanged {
+            from: to,
+            to,
+            detail: detail.into(),
+        },
+    );
+}
+
+pub(super) fn emit_hier_stage_running(
+    tx: Option<&mpsc::Sender<OperationEvent>>,
+    operation_id: &str,
+    stage_id: usize,
+    role_name: impl Into<String>,
+    detail: impl Into<String>,
+) {
+    emit_hier_event(
+        tx,
+        operation_id,
+        Some(stage_id),
+        OperationEventKind::StageStateChanged {
+            stage_id,
+            role_name: role_name.into(),
+            from: crate::supervisor::StageState::Pending,
+            to: crate::supervisor::StageState::Running,
+            detail: detail.into(),
+        },
+    );
+}
+
+pub(super) fn emit_hier_usage(
+    tx: Option<&mpsc::Sender<OperationEvent>>,
+    operation_id: &str,
+    stage_id: usize,
+    total_input_tokens: u64,
+    total_output_tokens: u64,
+) {
+    emit_hier_event(
+        tx,
+        operation_id,
+        Some(stage_id),
+        OperationEventKind::Provider {
+            stage_id,
+            event: Box::new(ProviderEvent::Usage(ProviderUsage {
+                input_tokens: Some(total_input_tokens),
+                output_tokens: Some(total_output_tokens),
+                raw_metadata: None,
+            })),
+        },
+    );
+}
+
+pub(super) fn forward_hier_provider_event(
+    tx: Option<&mpsc::Sender<OperationEvent>>,
+    operation_id: &str,
+    stage_id: usize,
+    event: ProviderEvent,
+) {
+    // Skip raw per-request Usage events so the UI cumulative token counter never regresses;
+    // the orchestrator emits cumulative Usage after each completed request.
+    if matches!(
+        event,
+        ProviderEvent::TextDelta { .. }
+            | ProviderEvent::Warning { .. }
+            | ProviderEvent::Failed { .. }
+    ) {
+        emit_hier_event(
+            tx,
+            operation_id,
+            Some(stage_id),
+            OperationEventKind::Provider {
+                stage_id,
+                event: Box::new(event),
+            },
+        );
+    }
+}
 
 pub(super) fn failed_empty_result(
     req: &HierarchicalAnalysisRequest,
@@ -150,12 +255,21 @@ pub(crate) fn estimate_group_prompt_envelope_tokens_for_unit(
     sys_tokens.saturating_add(unit_hdr).saturating_add(ev_ids)
 }
 
+/// Non-blocking event routing context for hierarchical provider streaming.
+#[derive(Clone, Copy)]
+pub(super) struct StreamEventCtx<'a> {
+    pub(super) tx: Option<&'a mpsc::Sender<OperationEvent>>,
+    pub(super) operation_id: &'a str,
+    pub(super) stage_id: usize,
+}
+
 pub(super) async fn stream_chat_with_deadline<P: AiProvider>(
     provider: &P,
     req: &ProviderRequest,
     op_cancel: &CancellationToken,
     deadline: std::time::Duration,
     stage_label: &str,
+    events: StreamEventCtx<'_>,
 ) -> Result<crate::provider::ProviderResponse, crate::provider::ProviderError> {
     let stage_cancel = CancellationToken::new();
     let linked_cancel = op_cancel.child_token();
@@ -175,7 +289,9 @@ pub(super) async fn stream_chat_with_deadline<P: AiProvider>(
                 format!("per-request deadline exceeded during {stage_label}"),
             ))
         }
-        r = provider.stream_chat(req, &stage_cancel, |_| {}) => r,
+        r = provider.stream_chat(req, &stage_cancel, |ev| {
+            forward_hier_provider_event(events.tx, events.operation_id, events.stage_id, ev);
+        }) => r,
     }
 }
 

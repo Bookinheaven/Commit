@@ -264,7 +264,7 @@ pub fn parse_and_validate_synthesis(
                 ));
             }
         };
-        let title_raw = obj
+        let raw_title = obj
             .get("title")
             .or_else(|| obj.get("description"))
             .and_then(Value::as_str)
@@ -276,6 +276,12 @@ pub fn parse_and_validate_synthesis(
                     "missing or empty 'title'".to_string(),
                 )
             })?;
+        let stripped = crate::generation::strip_duplicate_type_prefix(raw_title, ctype).trim();
+        let title_raw = if stripped.is_empty() {
+            raw_title
+        } else {
+            stripped
+        };
         subject_for_quality_title = title_raw.to_string();
         let sc_part = scope.map(|s| format!("({s})")).unwrap_or_default();
         let bang = if breaking_flag { "!" } else { "" };

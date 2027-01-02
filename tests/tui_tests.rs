@@ -450,7 +450,7 @@ fn test_headless_rendering_all_screens_and_small_terminal_fallback() {
         .map(|cell| cell.symbol())
         .collect();
     let top_pos = bad_text
-        .find("Top error [invalid_conventional_syntax]:")
+        .find("Error [invalid_conventional_syntax]:")
         .expect("top error hint must be rendered");
     assert!(
         bad_text.contains("(+1 more)"),
@@ -545,4 +545,356 @@ fn test_headless_rendering_all_screens_and_small_terminal_fallback() {
     );
     assert!(struct_rows.iter().any(|r| r.contains("- First change.")));
     assert!(struct_rows.iter().any(|r| r.contains("- Second cha")));
+
+    // Hierarchical Executing phase detail updates header and StageState::Running clears stale preview.
+    s.apply_operation_event(OperationEvent {
+        operation_id: "op-hier-ui".to_string(),
+        timestamp: std::time::UNIX_EPOCH,
+        stage_id: None,
+        kind: OperationEventKind::OperationStateChanged {
+            from: OperationState::Executing,
+            to: OperationState::Executing,
+            detail: "7/8 Analyzing unit 3/12 (batch 1/1): src/tui".to_string(),
+        },
+    });
+    assert_eq!(
+        s.current_phase,
+        "7/8 Analyzing unit 3/12 (batch 1/1): src/tui"
+    );
+    s.apply_operation_event(OperationEvent {
+        operation_id: "op-hier-ui".to_string(),
+        timestamp: std::time::UNIX_EPOCH,
+        stage_id: Some(2),
+        kind: OperationEventKind::StageStateChanged {
+            stage_id: 2,
+            role_name: "Group#2".to_string(),
+            from: commit::supervisor::StageState::Pending,
+            to: commit::supervisor::StageState::Running,
+            detail: "src/tui".to_string(),
+        },
+    });
+    assert!(s.streaming_preview.is_empty());
+
+    // Hierarchical group-analysis JSON `{ group_purpose, changes }` renders cleanly in preview.
+    s.streaming_preview =
+        "{\"group_purpose\":\"Update TUI event handling\",\"changes\":[\"Show live unit progress\",\"Clear stale preview\"]"
+            .to_string();
+    term.draw(|f| render_app(f, &s, &theme)).unwrap();
+    let hier_rows: Vec<String> = (0..term.backend().buffer().area.height)
+        .map(|y| {
+            (0..term.backend().buffer().area.width)
+                .map(|x| term.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect();
+    assert!(
+        hier_rows
+            .iter()
+            .any(|r| r.contains("7/8 Analyzing unit 3/12 (batch 1/1): src/tui"))
+    );
+    assert!(
+        hier_rows
+            .iter()
+            .any(|r| r.contains("Update TUI event handling"))
+    );
+    assert!(
+        hier_rows
+            .iter()
+            .any(|r| r.contains("- Show live unit progress"))
+    );
+}
+
+#[test]
+fn warning_bearing_candidate_accepts_into_git_preview_without_committing_and_keeps_history_collapsible()
+ {
+    use commit::generation::{
+        CandidateValidation, CommitConventionRules, CommitMessage, CommitMessageBody,
+        CommitMessageCandidate, EvidenceCatalog, ValidationStatus, ValidationWarning,
+    };
+    use commit::git_workflow::{
+        ApprovalSource, GitOperationApproval, GitWorkflowService, plan_commit,
+    };
+    use commit::hierarchical::assemble_multistage_synthesis_output;
+    use commit::hierarchical::model::{SynthesisPlan, SynthesisSlot};
+    use commit::tui::app::check_candidate_commit_gate;
+    use commit::tui::input::{UiAction, map_key_event};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::fs;
+    use std::process::Command;
+
+    // 1. Assembly-level deterministic normalization prevents `feat: feat: ...` at the source
+    //    while preserving meaning (no extra type prefix duplicated).
+    let plan = SynthesisPlan {
+        required_group_ids: vec![0],
+        slots: vec![SynthesisSlot {
+            slot_index: 0,
+            slot_id: "slot_0_a1".to_string(),
+            topic_label: "src/tui".to_string(),
+            group_ids: vec![0],
+            purposes: vec!["update review screen".to_string()],
+            key_changes: vec!["Allow accepting warning-bearing candidates in TUI".to_string()],
+            specificity_anchors: vec!["check_candidate_commit_gate".to_string()],
+            file_roles: vec!["tui".to_string()],
+            evidence_ids: vec!["file:src/tui/app.rs".to_string()],
+            source_categories: vec![commit::analysis::EvidenceCategory::DirectDiff],
+            uncertainties: Vec::new(),
+        }],
+    };
+    let mut catalog = EvidenceCatalog::default();
+    catalog.insert_entry(
+        "file:src/tui/app.rs",
+        commit::analysis::EvidenceCategory::DirectDiff,
+    );
+    let mut bullet_map = std::collections::BTreeMap::new();
+    bullet_map.insert(
+        0usize,
+        "Allow accepting warning-bearing candidates in TUI".to_string(),
+    );
+    let raw_hdr = r#"{"type":"feat","title":"feat: enhance hierarchical service and TUI review","overview":"Update candidate review and hierarchical progress."}"#;
+    let assembled = assemble_multistage_synthesis_output(
+        raw_hdr,
+        &plan,
+        &bullet_map,
+        &catalog,
+        &CommitConventionRules::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        assembled.subject,
+        "feat: enhance hierarchical service and TUI review"
+    );
+    assert!(
+        !assembled
+            .subject
+            .to_ascii_lowercase()
+            .starts_with("feat: feat:")
+    );
+
+    // 2. Also verify legacy raw `"subject": "feat: feat: ..."` is collapsed deterministically.
+    let raw_subj_hdr =
+        r#"{"subject":"feat: feat: enhance review screen","overview":"Update candidate review."}"#;
+    let assembled_subj = assemble_multistage_synthesis_output(
+        raw_subj_hdr,
+        &plan,
+        &bullet_map,
+        &catalog,
+        &CommitConventionRules::default(),
+    )
+    .unwrap();
+    assert_eq!(assembled_subj.subject, "feat: enhance review screen");
+
+    // 3. Keybindings expose `a`/`C` accept & commit, `v` details, `h` history on Review screen.
+    assert_eq!(
+        map_key_event(
+            TuiScreen::Review,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)
+        ),
+        UiAction::RequestGitCommit
+    );
+    assert_eq!(
+        map_key_event(
+            TuiScreen::Review,
+            KeyEvent::new(KeyCode::Char('C'), KeyModifiers::SHIFT)
+        ),
+        UiAction::RequestGitCommit
+    );
+    assert_eq!(
+        map_key_event(
+            TuiScreen::Review,
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE)
+        ),
+        UiAction::ToggleValidationDetails
+    );
+    assert_eq!(
+        map_key_event(
+            TuiScreen::Review,
+            KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE)
+        ),
+        UiAction::ToggleRevisionHistory
+    );
+
+    // 4. Temp repo: accepting warning-bearing candidate enters GitPreview (NEVER commits!)
+    //    and preserves warnings visibly; stale index change still blocks commit execution.
+    let tmp = std::env::temp_dir().join(format!(
+        "commit_warn_accept_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&tmp).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&tmp)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.name", "Test"]);
+    run(&["config", "user.email", "t@example.com"]);
+    fs::write(tmp.join("a.rs"), "pub fn a() {}\n").unwrap();
+    run(&["add", "a.rs"]);
+    run(&["commit", "-m", "init"]);
+    let head_before = String::from_utf8_lossy(
+        &Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&tmp)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    fs::write(tmp.join("a.rs"), "pub fn a() -> u32 { 1 }\n").unwrap();
+    run(&["add", "a.rs"]);
+
+    let make_cand =
+        |id: &str, subject: &str, parent: Option<&str>, warnings: Vec<ValidationWarning>| {
+            CommitMessageCandidate {
+                candidate_id: id.to_string(),
+                message: CommitMessage {
+                    subject: subject.to_string(),
+                    body: Some(CommitMessageBody {
+                        paragraphs: vec![
+                            "Return constant value from a.".to_string(),
+                            "- Return 1u32 from a.".to_string(),
+                        ],
+                    }),
+                    footers: Vec::new(),
+                },
+                evidence_references: Vec::new(),
+                validation: CandidateValidation {
+                    status: if warnings.is_empty() {
+                        ValidationStatus::Valid
+                    } else {
+                        ValidationStatus::ValidWithWarnings
+                    },
+                    convention_compliant: true,
+                    issues: Vec::new(),
+                    warnings,
+                    review_required: true,
+                    verified_evidence_count: 0,
+                    direct_diff_evidence_count: 0,
+                    partial_diff_evidence_count: 0,
+                    manifest_summary_only_evidence_count: 0,
+                    hierarchical_summary_evidence_count: 0,
+                    unknown_evidence_ids: Vec::new(),
+                },
+                provider_model_id: "m".to_string(),
+                stage_id: 0,
+                usage: None,
+                metrics: None,
+                is_duplicate_of: None,
+                parent_candidate_id: parent.map(str::to_string),
+                revision_feedback: parent.map(|_| "be more concise".to_string()),
+                review_required: true,
+            }
+        };
+
+    let c0 = make_cand(
+        "c0",
+        "feat: feat: enhance a with new features",
+        None,
+        vec![
+            ValidationWarning {
+                code: "duplicate_type_prefix",
+                field: "subject",
+                message: "subject duplicates commit type prefix 'feat'".to_string(),
+            },
+            ValidationWarning {
+                code: "subject_repeats_type",
+                field: "subject",
+                message: "subject redundantly says 'new feature' for commit type 'feat'"
+                    .to_string(),
+            },
+        ],
+    );
+    let c1 = make_cand(
+        "c1",
+        "feat: return constant value from a",
+        Some("c0"),
+        Vec::new(),
+    );
+    assert!(check_candidate_commit_gate(&c0).is_ok());
+
+    // Collapsible revision history hides intermediate c0 until `h` expands it.
+    let mut state = TuiState::new(
+        sample_repo(1, true),
+        ResourceProfile::Balanced,
+        "conventional".to_string(),
+        1,
+        Some("m".to_string()),
+    );
+    state.screen = TuiScreen::Review;
+    state.candidates = vec![c0.clone(), c1.clone()];
+    state.candidate_cursor = 1;
+    assert_eq!(state.visible_candidate_indices(), vec![1]);
+    assert_eq!(state.hidden_revision_count(), 1);
+    state.toggle_revision_history();
+    assert_eq!(state.visible_candidate_indices(), vec![0, 1]);
+    // Selecting older parent c0 remains possible and passes acceptance check.
+    state.move_up();
+    assert_eq!(state.candidate_cursor, 0);
+    assert!(check_candidate_commit_gate(state.selected_candidate().unwrap()).is_ok());
+
+    // Rendering Review for warning-bearing c0 shows READY WITH WARNINGS (not NEEDS REVISION).
+    let theme = TuiTheme::default();
+    let backend = TestBackend::new(110, 24);
+    let mut term = Terminal::new(backend).unwrap();
+    term.draw(|f| render_app(f, &state, &theme)).unwrap();
+    let rows: Vec<String> = (0..term.backend().buffer().area.height)
+        .map(|y| {
+            (0..term.backend().buffer().area.width)
+                .map(|x| term.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect();
+    assert!(rows.iter().any(|r| r.contains("READY WITH WARNINGS")));
+    assert!(rows.iter().all(|r| !r.contains("NEEDS REVISION")));
+    assert!(rows.iter().all(|r| !r.contains("quality gate blocked")));
+
+    // Planning commit for c0 does NOT mutate HEAD and stale index change blocks execution.
+    let plan = plan_commit(
+        &tmp,
+        commit::git_workflow::CommitRequest {
+            message: c0.message.format_plain(),
+            validate_conventional: true,
+        },
+    )
+    .unwrap();
+    let head_after_plan = String::from_utf8_lossy(
+        &Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&tmp)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    assert_eq!(head_before, head_after_plan);
+
+    // Mutate staged index after planning -> approval check rejects with SnapshotChanged!
+    fs::write(tmp.join("a.rs"), "pub fn a() -> u32 { 2 }\n").unwrap();
+    run(&["add", "a.rs"]);
+    let approval = GitOperationApproval::for_plan(&plan, ApprovalSource::TuiConfirmation, 1);
+    let exec_err = GitWorkflowService
+        .execute_commit(&plan, &approval)
+        .unwrap_err();
+    assert!(
+        matches!(
+            exec_err,
+            commit::git_workflow::GitOperationError::SnapshotChanged(_)
+        ),
+        "stale snapshot must block execution, got {exec_err:?}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
 }

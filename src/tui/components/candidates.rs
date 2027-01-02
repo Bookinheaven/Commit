@@ -1,6 +1,6 @@
 //! Candidate review view: navigable list + full message/validation/evidence/metrics detail.
 
-use crate::generation::ValidationStatus;
+use crate::generation::{CandidateReviewState, ValidationStatus};
 use crate::tui::state::TuiState;
 use crate::tui::theme::TuiTheme;
 use ratatui::Frame;
@@ -28,10 +28,11 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTh
         .split(area)
     };
 
-    let items: Vec<ListItem<'_>> = state
-        .candidates
+    let visible_indices = state.visible_candidate_indices();
+    let hidden_revs = state.hidden_revision_count();
+    let items: Vec<ListItem<'_>> = visible_indices
         .iter()
-        .enumerate()
+        .filter_map(|&idx| state.candidates.get(idx).map(|cand| (idx, cand)))
         .map(|(idx, cand)| {
             let (badge, style) = match cand.validation.status {
                 ValidationStatus::Valid => ("✓", theme.success),
@@ -60,8 +61,23 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTh
         })
         .collect();
 
+    let list_title = if hidden_revs > 0 {
+        format!(
+            " Candidates ({}, +{hidden_revs} older rev — h) ",
+            visible_indices.len()
+        )
+    } else if state.show_revision_history
+        && state
+            .candidates
+            .iter()
+            .any(|c| c.parent_candidate_id.is_some())
+    {
+        format!(" History ({}) ", state.candidates.len())
+    } else {
+        format!(" Candidates ({}) ", state.candidates.len())
+    };
     let list_block = Block::default()
-        .title(format!(" Candidates ({}) ", state.candidates.len()))
+        .title(list_title)
         .title_style(theme.section_heading)
         .borders(if split_horizontal {
             Borders::TOP | Borders::LEFT | Borders::BOTTOM | Borders::RIGHT
@@ -75,13 +91,12 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTh
 
     if let Some(cand) = state.selected_candidate() {
         let mut lines = Vec::new();
-        let (status_pill, pill_style) = match cand.validation.status {
-            ValidationStatus::Valid => (" VALID ", theme.badge_ok),
-            ValidationStatus::ValidWithWarnings if cand.validation.needs_revision() => {
-                (" NEEDS REVISION ", theme.badge_warn)
-            }
-            ValidationStatus::ValidWithWarnings => (" VALID (ADVISORIES) ", theme.badge_ok),
-            ValidationStatus::Invalid => (" INVALID ", theme.badge_err),
+        let review_state = cand.validation.review_state();
+        let (status_pill, pill_style) = match review_state {
+            CandidateReviewState::Ready => (" READY ", theme.badge_ok),
+            CandidateReviewState::ReadyWithWarnings => (" READY WITH WARNINGS ", theme.badge_warn),
+            CandidateReviewState::RevisionSuggested => (" READY WITH WARNINGS ", theme.badge_warn),
+            CandidateReviewState::Invalid => (" INVALID ", theme.badge_err),
         };
         let mut meta_spans = vec![
             Span::styled(status_pill, pill_style),
@@ -141,10 +156,14 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTh
             };
             lines.push(Line::from(Span::styled(
                 format!(
-                    "Top error [{}]: {}{more}",
+                    "Error [{}]: {}{more}",
                     first_issue.code, first_issue.message
                 ),
                 theme.error,
+            )));
+            lines.push(Line::from(Span::styled(
+                "Action: press r to revise with feedback (or c to copy manually).",
+                theme.muted,
             )));
         } else if let Some(first_warn) = cand
             .validation
@@ -160,17 +179,17 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTh
             };
             lines.push(Line::from(Span::styled(
                 format!(
-                    "Top warning [{}]: {}{more}",
+                    "Warning [{}]: {}{more}",
                     first_warn.code, first_warn.message
                 ),
                 theme.warning,
             )));
-            if cand.validation.needs_revision() {
-                lines.push(Line::from(Span::styled(
-                    "Action: press r to revise with feedback (quality gate blocked clean acceptance)",
-                    theme.accent,
-                )));
-            }
+            let action_hint = if review_state == CandidateReviewState::RevisionSuggested {
+                "Revision suggested — still acceptable: press a/C to accept & commit, r to revise, or v for details."
+            } else {
+                "Advisory warning — press a/C to accept & commit, r to revise, or v for details."
+            };
+            lines.push(Line::from(Span::styled(action_hint, theme.accent)));
         }
 
         // Visual rule separating metadata from the actual commit message preview.
@@ -190,22 +209,33 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &TuiTh
             lines.push(Line::from(Span::styled(f.format_line(), theme.accent)));
         }
 
-        let has_footer_meta = !cand.validation.issues.is_empty()
-            || !cand.validation.warnings.is_empty()
-            || !cand.evidence_references.is_empty();
+        let has_footer_meta = state.show_validation_details
+            && (!cand.validation.issues.is_empty()
+                || !cand.validation.warnings.is_empty()
+                || !cand.evidence_references.is_empty());
         if has_footer_meta {
             lines.push(Line::from(Span::styled("─".repeat(rule_len), theme.border)));
-        }
-        for issue in &cand.validation.issues {
+            for issue in &cand.validation.issues {
+                lines.push(Line::from(Span::styled(
+                    format!("✖ error [{}]: {}", issue.code, issue.message),
+                    theme.error,
+                )));
+            }
+            for w in &cand.validation.warnings {
+                lines.push(Line::from(Span::styled(
+                    format!("⚠ warn [{}]: {}", w.code, w.message),
+                    theme.warning,
+                )));
+            }
+        } else if !cand.validation.issues.is_empty() || !cand.validation.warnings.is_empty() {
+            lines.push(Line::from(Span::styled("─".repeat(rule_len), theme.border)));
             lines.push(Line::from(Span::styled(
-                format!("✖ error [{}]: {}", issue.code, issue.message),
-                theme.error,
-            )));
-        }
-        for w in &cand.validation.warnings {
-            lines.push(Line::from(Span::styled(
-                format!("⚠ warn [{}]: {}", w.code, w.message),
-                theme.warning,
+                format!(
+                    "Validation details hidden ({} error(s), {} warning(s)) — press v to expand.",
+                    cand.validation.issues.len(),
+                    cand.validation.warnings.len()
+                ),
+                theme.muted,
             )));
         }
         if let Some(cov) = state

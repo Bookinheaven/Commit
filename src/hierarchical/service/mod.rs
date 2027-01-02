@@ -65,8 +65,8 @@ use crate::policy::{
 };
 use crate::provider::{AiProvider, ProviderMessage, ProviderRequest};
 use crate::supervisor::{
-    CheckpointStatus, CheckpointStore, ExecutionControls, ExecutionFailureKind, OperationState,
-    compute_repo_identity_fingerprint,
+    CheckpointStatus, CheckpointStore, ExecutionControls, ExecutionFailureKind, OperationEvent,
+    OperationState, compute_repo_identity_fingerprint,
 };
 use anchors::merge_specificity_anchors;
 use checkpoint::{persist_checkpoint, validate_and_load_checkpoint};
@@ -77,9 +77,10 @@ use correction::{
 };
 use group_analysis::build_group_analysis_prompt;
 use helpers::{
-    estimate_group_prompt_envelope_tokens_for_unit, failed_empty_result, looks_truncated_json,
-    map_synthesis_warning_code, push_unique_warning, stream_chat_with_deadline,
-    truncate_partial_output,
+    StreamEventCtx, emit_hier_phase, emit_hier_stage_running, emit_hier_usage,
+    estimate_group_prompt_envelope_tokens_for_unit, failed_empty_result,
+    forward_hier_provider_event, looks_truncated_json, map_synthesis_warning_code,
+    push_unique_warning, stream_chat_with_deadline, truncate_partial_output,
 };
 use partition_slice::{
     slice_analysis_for_partition, slice_parsed_diff_for_partition, slice_snapshot,
@@ -112,6 +113,7 @@ pub struct HierarchicalAnalysisService<G, P, S: SystemProbe> {
     provider: P,
     monitor: ResourceMonitor<S>,
     checkpoints: Option<CheckpointStore>,
+    event_tx: Option<tokio::sync::mpsc::Sender<OperationEvent>>,
 }
 
 impl<G, P, S> HierarchicalAnalysisService<G, P, S>
@@ -131,7 +133,15 @@ where
             provider,
             monitor,
             checkpoints,
+            event_tx: None,
         }
+    }
+
+    /// Attach an optional bounded event channel for live UI progress and streaming previews.
+    /// Events are sent non-blockingly (`try_send`) so slow renderers never stall inference.
+    pub fn with_event_sender(mut self, tx: tokio::sync::mpsc::Sender<OperationEvent>) -> Self {
+        self.event_tx = Some(tx);
+        self
     }
 
     /// Run sequential group analysis across all units, checkpointing each completed
@@ -204,6 +214,12 @@ where
         let op_cancel = controls.operation_token();
 
         // 1. Capture authoritative snapshot & build deterministic plan.
+        emit_hier_phase(
+            self.event_tx.as_ref(),
+            &req.operation_id,
+            OperationState::CapturingSnapshot,
+            "",
+        );
         let snapshot = match self.git.capture_snapshot(repo_path) {
             Ok(s) => s,
             Err(err) => {
@@ -219,6 +235,12 @@ where
         let repo_fp = compute_repo_identity_fingerprint(&snapshot.repo_root);
         let snap_fp = snapshot.fingerprint.to_string();
 
+        emit_hier_phase(
+            self.event_tx.as_ref(),
+            &req.operation_id,
+            OperationState::ProcessingDiff,
+            "",
+        );
         let parsed_diff = match parse_snapshot_diff(&snapshot) {
             Ok(d) => d,
             Err(err) => {
@@ -231,11 +253,23 @@ where
                 );
             }
         };
+        emit_hier_phase(
+            self.event_tx.as_ref(),
+            &req.operation_id,
+            OperationState::AnalyzingChanges,
+            "",
+        );
         let analysis = analyze_staged_changes(&self.git, &snapshot, &parsed_diff);
         let raw_unit_plan =
             build_analysis_unit_plan(&snapshot, &parsed_diff, &analysis, &req.limits);
 
         // 2. Assess initial environment & policy.
+        emit_hier_phase(
+            self.event_tx.as_ref(),
+            &req.operation_id,
+            OperationState::Routing,
+            "",
+        );
         let assessment = self
             .monitor
             .assess_environment(Some(&self.provider), &op_cancel)
@@ -1520,7 +1554,28 @@ where
                 let stage_t0 = Instant::now();
                 requests_executed += 1;
                 tracker.submitted_units += 1;
+                emit_hier_phase(
+                    self.event_tx.as_ref(),
+                    &req.operation_id,
+                    OperationState::Executing,
+                    format!(
+                        "7/8 Analyzing unit {}/{} (batch {}/{}): {}",
+                        completed_summaries.len() + 1,
+                        unit_plan.units.len(),
+                        cur_batch_id + 1,
+                        batch_plan.len(),
+                        unit.label
+                    ),
+                );
+                emit_hier_stage_running(
+                    self.event_tx.as_ref(),
+                    &req.operation_id,
+                    unit.unit_id,
+                    format!("Group#{}", unit.unit_id),
+                    unit.label.clone(),
+                );
 
+                let evt_tx = self.event_tx.as_ref();
                 let resp = tokio::select! {
                     biased;
                     _ = linked_cancel.cancelled() => {
@@ -1541,7 +1596,14 @@ where
                             "per-request deadline exceeded during group analysis",
                         ))
                     }
-                    r = self.provider.stream_chat(&provider_req, &stage_cancel, |_| {}) => r,
+                    r = self.provider.stream_chat(&provider_req, &stage_cancel, |ev| {
+                        forward_hier_provider_event(
+                            evt_tx,
+                            &req.operation_id,
+                            unit.unit_id,
+                            ev,
+                        );
+                    }) => r,
                 };
                 let elapsed_ms = stage_t0.elapsed().as_millis() as u64;
 
@@ -1650,6 +1712,13 @@ where
                 let out_tok = response.usage.as_ref().and_then(|u| u.output_tokens);
                 total_in_tokens = total_in_tokens.saturating_add(in_tok.unwrap_or(est_req_in));
                 total_out_tokens = total_out_tokens.saturating_add(out_tok.unwrap_or(0));
+                emit_hier_usage(
+                    self.event_tx.as_ref(),
+                    &req.operation_id,
+                    unit.unit_id,
+                    total_in_tokens,
+                    total_out_tokens,
+                );
                 stage_timings.push(StageTimingRecord {
                     stage_label: format!("group#{}", unit.unit_id),
                     unit_id: Some(unit.unit_id),
@@ -2359,12 +2428,34 @@ where
 
                 let gt0 = Instant::now();
                 requests_executed += 1;
+                let total_synth_chunks = synthesis_plan.slots.len().div_ceil(synth_chunk_size);
+                emit_hier_phase(
+                    self.event_tx.as_ref(),
+                    &req.operation_id,
+                    OperationState::Executing,
+                    format!(
+                        "7/8 Synthesizing bullets (chunk {}/{total_synth_chunks})",
+                        g_idx + 1
+                    ),
+                );
+                emit_hier_stage_running(
+                    self.event_tx.as_ref(),
+                    &req.operation_id,
+                    unit_plan.units.len() + g_idx,
+                    format!("SynthGroup#{g_idx}"),
+                    "synthesizing bullets",
+                );
                 let g_resp = match stream_chat_with_deadline(
                     &self.provider,
                     &g_req,
                     &op_cancel,
                     g_deadline,
                     &format!("group synthesis #{g_idx}"),
+                    StreamEventCtx {
+                        tx: self.event_tx.as_ref(),
+                        operation_id: &req.operation_id,
+                        stage_id: unit_plan.units.len() + g_idx,
+                    },
                 )
                 .await
                 {
@@ -2423,6 +2514,13 @@ where
                 let g_out = g_resp.usage.as_ref().and_then(|u| u.output_tokens);
                 total_in_tokens = total_in_tokens.saturating_add(g_in.unwrap_or(est_g_in));
                 total_out_tokens = total_out_tokens.saturating_add(g_out.unwrap_or(0));
+                emit_hier_usage(
+                    self.event_tx.as_ref(),
+                    &req.operation_id,
+                    unit_plan.units.len() + g_idx,
+                    total_in_tokens,
+                    total_out_tokens,
+                );
                 stage_timings.push(StageTimingRecord {
                     stage_label: format!("synth_group#{g_idx}"),
                     unit_id: None,
@@ -2732,12 +2830,34 @@ where
 
             let synth_t0 = Instant::now();
             requests_executed += 1;
+            emit_hier_phase(
+                self.event_tx.as_ref(),
+                &req.operation_id,
+                OperationState::Executing,
+                if use_multistage_synth {
+                    "7/8 Synthesizing commit header"
+                } else {
+                    "7/8 Synthesizing commit message"
+                },
+            );
+            emit_hier_stage_running(
+                self.event_tx.as_ref(),
+                &req.operation_id,
+                unit_plan.units.len(),
+                "Synthesizer",
+                "final synthesis",
+            );
             let synth_resp = match stream_chat_with_deadline(
                 &self.provider,
                 &synth_req,
                 &op_cancel,
                 synth_req_deadline,
                 "final synthesis",
+                StreamEventCtx {
+                    tx: self.event_tx.as_ref(),
+                    operation_id: &req.operation_id,
+                    stage_id: unit_plan.units.len(),
+                },
             )
             .await
             {
@@ -2805,6 +2925,13 @@ where
             let s_out = synth_resp.usage.as_ref().and_then(|u| u.output_tokens);
             total_in_tokens = total_in_tokens.saturating_add(s_in.unwrap_or(est_synth_in));
             total_out_tokens = total_out_tokens.saturating_add(s_out.unwrap_or(0));
+            emit_hier_usage(
+                self.event_tx.as_ref(),
+                &req.operation_id,
+                unit_plan.units.len(),
+                total_in_tokens,
+                total_out_tokens,
+            );
             stage_timings.push(StageTimingRecord {
                 stage_label: "synthesis".to_string(),
                 unit_id: None,
@@ -3042,12 +3169,30 @@ where
                 .with_temperature(0.1);
                 let fix_t0 = Instant::now();
                 requests_executed += 1;
+                emit_hier_phase(
+                    self.event_tx.as_ref(),
+                    &req.operation_id,
+                    OperationState::Executing,
+                    format!("7/8 Refining synthesis (correction chunk #{})", c_idx + 1),
+                );
+                emit_hier_stage_running(
+                    self.event_tx.as_ref(),
+                    &req.operation_id,
+                    unit_plan.units.len() + c_idx,
+                    format!("SynthCorr#{c_idx}"),
+                    "synthesis correction",
+                );
                 match stream_chat_with_deadline(
                     &self.provider,
                     &fix_req,
                     &op_cancel,
                     eff_limits.max_request_deadline,
                     &format!("synthesis correction #{c_idx}"),
+                    StreamEventCtx {
+                        tx: self.event_tx.as_ref(),
+                        operation_id: &req.operation_id,
+                        stage_id: unit_plan.units.len() + c_idx,
+                    },
                 )
                 .await
                 {
@@ -3058,6 +3203,13 @@ where
                         total_in_tokens =
                             total_in_tokens.saturating_add(f_in.unwrap_or(est_fix_in));
                         total_out_tokens = total_out_tokens.saturating_add(f_out.unwrap_or(0));
+                        emit_hier_usage(
+                            self.event_tx.as_ref(),
+                            &req.operation_id,
+                            unit_plan.units.len() + c_idx,
+                            total_in_tokens,
+                            total_out_tokens,
+                        );
                         stage_timings.push(StageTimingRecord {
                             stage_label: format!("synth_corr#{c_idx}"),
                             unit_id: None,
@@ -3263,12 +3415,30 @@ where
                     .with_temperature(0.1);
                     let subj_t0 = Instant::now();
                     requests_executed += 1;
+                    emit_hier_phase(
+                        self.event_tx.as_ref(),
+                        &req.operation_id,
+                        OperationState::Executing,
+                        "7/8 Correcting commit subject",
+                    );
+                    emit_hier_stage_running(
+                        self.event_tx.as_ref(),
+                        &req.operation_id,
+                        unit_plan.units.len(),
+                        "SubjectCorrection",
+                        "subject correction",
+                    );
                     match stream_chat_with_deadline(
                         &self.provider,
                         &subj_req,
                         &op_cancel,
                         eff_limits.max_request_deadline,
                         "subject correction",
+                        StreamEventCtx {
+                            tx: self.event_tx.as_ref(),
+                            operation_id: &req.operation_id,
+                            stage_id: unit_plan.units.len(),
+                        },
                     )
                     .await
                     {
@@ -3279,6 +3449,13 @@ where
                             total_in_tokens =
                                 total_in_tokens.saturating_add(s_in.unwrap_or(est_subj_in));
                             total_out_tokens = total_out_tokens.saturating_add(s_out.unwrap_or(0));
+                            emit_hier_usage(
+                                self.event_tx.as_ref(),
+                                &req.operation_id,
+                                unit_plan.units.len(),
+                                total_in_tokens,
+                                total_out_tokens,
+                            );
                             stage_timings.push(StageTimingRecord {
                                 stage_label: "subject_correction".to_string(),
                                 unit_id: None,
@@ -3406,12 +3583,30 @@ where
                         .with_temperature(0.1);
                         let rev_t0 = Instant::now();
                         requests_executed += 1;
+                        emit_hier_phase(
+                            self.event_tx.as_ref(),
+                            &req.operation_id,
+                            OperationState::Executing,
+                            "7/8 Revising commit message",
+                        );
+                        emit_hier_stage_running(
+                            self.event_tx.as_ref(),
+                            &req.operation_id,
+                            unit_plan.units.len(),
+                            "SynthesisRevision",
+                            "synthesis revision",
+                        );
                         match stream_chat_with_deadline(
                             &self.provider,
                             &rev_req,
                             &op_cancel,
                             eff_limits.max_request_deadline,
                             "synthesis revision",
+                            StreamEventCtx {
+                                tx: self.event_tx.as_ref(),
+                                operation_id: &req.operation_id,
+                                stage_id: unit_plan.units.len(),
+                            },
                         )
                         .await
                         {
@@ -3423,6 +3618,13 @@ where
                                     total_in_tokens.saturating_add(r_in.unwrap_or(est_rev_in));
                                 total_out_tokens =
                                     total_out_tokens.saturating_add(r_out.unwrap_or(0));
+                                emit_hier_usage(
+                                    self.event_tx.as_ref(),
+                                    &req.operation_id,
+                                    unit_plan.units.len(),
+                                    total_in_tokens,
+                                    total_out_tokens,
+                                );
                                 stage_timings.push(StageTimingRecord {
                                     stage_label: "synthesis_revision".to_string(),
                                     unit_id: None,

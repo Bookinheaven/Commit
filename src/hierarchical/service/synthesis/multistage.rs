@@ -448,7 +448,7 @@ pub fn assemble_multistage_synthesis_output(
                 "empty 'subject' in final synthesis header".to_string(),
             ));
         }
-        s.to_string()
+        crate::generation::dedupe_repeated_conventional_prefix(s)
     } else {
         let ctype = obj
             .get("type")
@@ -461,7 +461,7 @@ pub fn assemble_multistage_synthesis_output(
                     "missing 'type' in final synthesis header".to_string(),
                 )
             })?;
-        let title = obj
+        let raw_title = obj
             .get("title")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -472,6 +472,12 @@ pub fn assemble_multistage_synthesis_output(
                     "missing 'title' in final synthesis header".to_string(),
                 )
             })?;
+        let stripped = crate::generation::strip_duplicate_type_prefix(raw_title, ctype).trim();
+        let title = if stripped.is_empty() {
+            raw_title
+        } else {
+            stripped
+        };
         let bang = if breaking_flag && rules.allow_breaking_change_marker {
             "!"
         } else {

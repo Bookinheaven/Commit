@@ -22,9 +22,12 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, theme: &TuiTheme) {
         (
             "Review & Git Workflow",
             &[
+                ("a / C", "Accept & preview Git commit (warnings allowed)"),
+                ("U", "Accept, commit, then confirm push separately"),
+                ("r", "Revise selected candidate with feedback"),
                 ("c", "Copy full message (subject + body + footers)"),
-                ("C", "Preview & confirm Git commit"),
-                ("U", "Preview & confirm commit, then push separately"),
+                ("v", "Toggle full validation warnings & details"),
+                ("h", "Toggle collapsed revision history"),
                 ("PgUp / K", "Scroll candidate message up"),
                 ("PgDn / J", "Scroll candidate message down"),
             ],

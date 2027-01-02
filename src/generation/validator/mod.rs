@@ -339,15 +339,15 @@ pub fn validate_candidate_with_style(
                                 .to_string(),
                         });
                     }
-                    // Reject duplicated type prefixes such as `fix: fix(divide by zero)` or `fix: fix: ...`.
+                    // Warn on duplicated type prefixes such as `fix: fix(divide by zero)` or `feat: feat: ...`.
+                    // Stylistic duplication is advisory (revision suggested), never a fatal integrity failure.
                     if has_duplicate_type_prefix(&header.description, &header.commit_type) {
                         convention_compliant = false;
-                        issues.push(ValidationIssue {
+                        warnings.push(ValidationWarning {
                             code: "duplicate_type_prefix",
-                            severity: ValidationSeverity::Error,
                             field: "subject",
                             message: format!(
-                                "description repeats commit type prefix '{}' (e.g. '{}: {}(...)')",
+                                "subject duplicates commit type prefix '{}' (e.g. '{}: {}(...)')",
                                 header.commit_type, header.commit_type, header.commit_type
                             ),
                         });

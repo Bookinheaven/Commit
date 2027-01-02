@@ -2309,19 +2309,21 @@ fn subject_only_correction_validation_matrix() {
 }
 
 #[test]
-fn tui_quality_gate_blocks_needs_revision_and_invalid_from_git_commit() {
+fn quality_warnings_never_block_human_acceptance_while_invalid_remains_rejected() {
     use commit::generation::{
-        CandidateValidation, CommitMessage, CommitMessageBody, CommitMessageCandidate,
-        ValidationIssue, ValidationSeverity, ValidationStatus, ValidationWarning,
+        CandidateReviewState, CandidateValidation, CommitMessage, CommitMessageBody,
+        CommitMessageCandidate, ValidationIssue, ValidationSeverity, ValidationStatus,
+        ValidationWarning,
     };
     use commit::tui::app::check_candidate_commit_gate;
 
-    let make_cand = |status: ValidationStatus,
+    let make_cand = |subject: &str,
+                     status: ValidationStatus,
                      warnings: Vec<ValidationWarning>,
                      issues: Vec<ValidationIssue>| CommitMessageCandidate {
         candidate_id: "c0".to_string(),
         message: CommitMessage {
-            subject: "refactor: Refactor parser".to_string(),
+            subject: subject.to_string(),
             body: Some(CommitMessageBody {
                 paragraphs: vec![
                     "Simplify parser error paths.".to_string(),
@@ -2354,22 +2356,35 @@ fn tui_quality_gate_blocks_needs_revision_and_invalid_from_git_commit() {
         review_required: true,
     };
 
-    // 1. NeedsRevision blocks entering GitPreview.
-    let needs_rev = make_cand(
+    // 1. Duplicate commit-type prefix + redundant wording is RevisionSuggested (advisory) — STILL acceptable!
+    let dup_prefix = make_cand(
+        "feat: feat: Enhance hierarchical service and TUI components with new features and tests",
         ValidationStatus::ValidWithWarnings,
-        vec![ValidationWarning {
-            code: "subject_repeats_type",
-            field: "subject",
-            message: "repeats type".to_string(),
-        }],
+        vec![
+            ValidationWarning {
+                code: "duplicate_type_prefix",
+                field: "subject",
+                message: "subject duplicates commit type prefix 'feat'".to_string(),
+            },
+            ValidationWarning {
+                code: "subject_repeats_type",
+                field: "subject",
+                message: "subject redundantly says 'new feature' for commit type 'feat'"
+                    .to_string(),
+            },
+        ],
         Vec::new(),
     );
-    let err = check_candidate_commit_gate(&needs_rev).unwrap_err();
-    assert!(err.contains("requires revision"));
-    assert!(err.contains("subject_repeats_type"));
+    assert_eq!(
+        dup_prefix.validation.review_state(),
+        CandidateReviewState::RevisionSuggested
+    );
+    assert!(dup_prefix.validation.is_acceptable());
+    assert!(check_candidate_commit_gate(&dup_prefix).is_ok());
 
-    // 2. Invalid blocks entering GitPreview.
+    // 2. Invalid candidate remains strictly rejected.
     let invalid = make_cand(
+        "refactor: Refactor parser",
         ValidationStatus::Invalid,
         Vec::new(),
         vec![ValidationIssue {
@@ -2379,14 +2394,20 @@ fn tui_quality_gate_blocks_needs_revision_and_invalid_from_git_commit() {
             message: "empty".to_string(),
         }],
     );
+    assert_eq!(
+        invalid.validation.review_state(),
+        CandidateReviewState::Invalid
+    );
+    assert!(!invalid.validation.is_acceptable());
     assert!(
         check_candidate_commit_gate(&invalid)
             .unwrap_err()
             .contains("invalid candidate")
     );
 
-    // 3. CleanWithAdvisories (e.g., subject_length_preference) remains allowed.
+    // 3. ReadyWithWarnings (e.g., subject_length_preference) remains allowed.
     let advisory = make_cand(
+        "refactor: simplify parser error handling across modules",
         ValidationStatus::ValidWithWarnings,
         vec![ValidationWarning {
             code: "subject_length_preference",
@@ -2395,10 +2416,20 @@ fn tui_quality_gate_blocks_needs_revision_and_invalid_from_git_commit() {
         }],
         Vec::new(),
     );
+    assert_eq!(
+        advisory.validation.review_state(),
+        CandidateReviewState::ReadyWithWarnings
+    );
     assert!(check_candidate_commit_gate(&advisory).is_ok());
 
-    // 4. Clean Valid candidate remains allowed.
-    let valid = make_cand(ValidationStatus::Valid, Vec::new(), Vec::new());
+    // 4. Clean Ready candidate remains allowed.
+    let valid = make_cand(
+        "refactor: simplify parser error handling",
+        ValidationStatus::Valid,
+        Vec::new(),
+        Vec::new(),
+    );
+    assert_eq!(valid.validation.review_state(), CandidateReviewState::Ready);
     assert!(check_candidate_commit_gate(&valid).is_ok());
 }
 

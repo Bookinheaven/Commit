@@ -305,6 +305,8 @@ pub struct TuiState {
     pub candidate_cursor: usize,
     pub candidate_scroll: u16,
     pub show_candidate_detail: bool,
+    pub show_validation_details: bool,
+    pub show_revision_history: bool,
     pub error_title: Option<String>,
     pub error_detail: Option<String>,
     pub partial_output: Option<String>,
@@ -376,6 +378,8 @@ impl TuiState {
             candidate_cursor: 0,
             candidate_scroll: 0,
             show_candidate_detail: true,
+            show_validation_details: true,
+            show_revision_history: false,
             error_title: None,
             error_detail: None,
             partial_output: None,
@@ -447,10 +451,15 @@ impl TuiState {
                 self.checkpoint_cursor -= 1;
                 self.dirty = true;
             }
-            TuiScreen::Review if self.candidate_cursor > 0 => {
-                self.candidate_cursor -= 1;
-                self.candidate_scroll = 0;
-                self.dirty = true;
+            TuiScreen::Review => {
+                let vis = self.visible_candidate_indices();
+                if let Some(pos) = vis.iter().position(|&i| i == self.candidate_cursor)
+                    && pos > 0
+                {
+                    self.candidate_cursor = vis[pos - 1];
+                    self.candidate_scroll = 0;
+                    self.dirty = true;
+                }
             }
             _ => {}
         }
@@ -466,10 +475,15 @@ impl TuiState {
                 self.checkpoint_cursor += 1;
                 self.dirty = true;
             }
-            TuiScreen::Review if self.candidate_cursor + 1 < self.candidates.len() => {
-                self.candidate_cursor += 1;
-                self.candidate_scroll = 0;
-                self.dirty = true;
+            TuiScreen::Review => {
+                let vis = self.visible_candidate_indices();
+                if let Some(pos) = vis.iter().position(|&i| i == self.candidate_cursor)
+                    && pos + 1 < vis.len()
+                {
+                    self.candidate_cursor = vis[pos + 1];
+                    self.candidate_scroll = 0;
+                    self.dirty = true;
+                }
             }
             _ => {}
         }
@@ -616,7 +630,10 @@ impl TuiState {
                 self.operation_state = to;
                 if matches!(
                     to,
-                    OperationState::Pausing | OperationState::Paused | OperationState::Resuming
+                    OperationState::Pausing
+                        | OperationState::Paused
+                        | OperationState::Resuming
+                        | OperationState::Executing
                 ) && !detail.is_empty()
                 {
                     self.current_phase = detail.clone();
@@ -631,6 +648,12 @@ impl TuiState {
                 }
                 if !detail.is_empty() && matches!(to, OperationState::Invalidated) {
                     self.error_detail = Some(detail);
+                }
+            }
+            OperationEventKind::StageStateChanged { to, .. } => {
+                if to == crate::supervisor::StageState::Running {
+                    // Start each sequential analysis/synthesis stage with a clean preview.
+                    self.streaming_preview.clear();
                 }
             }
             OperationEventKind::Provider { event, .. } => match *event {
@@ -787,6 +810,59 @@ impl TuiState {
 
     pub fn format_selected_message(&self) -> Option<String> {
         self.selected_candidate().map(|c| c.message.format_plain())
+    }
+
+    /// Indices of candidates shown in the primary review list.
+    ///
+    /// When `show_revision_history` is `false`, intermediate superseded revisions (candidates
+    /// whose `candidate_id` appears as `parent_candidate_id` of another candidate) are collapsed
+    /// so the latest revision stays prominent without cluttering the list. All candidates remain
+    /// stored and selectable when history is expanded.
+    pub fn visible_candidate_indices(&self) -> Vec<usize> {
+        if self.show_revision_history {
+            return (0..self.candidates.len()).collect();
+        }
+        let parents: std::collections::BTreeSet<&str> = self
+            .candidates
+            .iter()
+            .filter_map(|c| c.parent_candidate_id.as_deref())
+            .collect();
+        let leaves: Vec<usize> = self
+            .candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !parents.contains(c.candidate_id.as_str()))
+            .map(|(i, _)| i)
+            .collect();
+        if leaves.is_empty() {
+            (0..self.candidates.len()).collect()
+        } else {
+            leaves
+        }
+    }
+
+    /// Number of collapsed intermediate revision candidates hidden from the primary list.
+    pub fn hidden_revision_count(&self) -> usize {
+        self.candidates
+            .len()
+            .saturating_sub(self.visible_candidate_indices().len())
+    }
+
+    pub fn toggle_validation_details(&mut self) {
+        self.show_validation_details = !self.show_validation_details;
+        self.dirty = true;
+    }
+
+    pub fn toggle_revision_history(&mut self) {
+        self.show_revision_history = !self.show_revision_history;
+        let vis = self.visible_candidate_indices();
+        if !vis.contains(&self.candidate_cursor)
+            && let Some(&last) = vis.last()
+        {
+            self.candidate_cursor = last;
+            self.candidate_scroll = 0;
+        }
+        self.dirty = true;
     }
 
     /// Open the multiline feedback screen targeting the currently selected candidate.

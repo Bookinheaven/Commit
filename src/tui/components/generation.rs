@@ -129,23 +129,37 @@ fn format_stream_preview(raw: &str, theme: &TuiTheme) -> Vec<Line<'static>> {
         return raw.lines().map(|l| Line::from(l.to_string())).collect();
     }
 
-    let subject = extract_partial_json_string(trimmed, "subject").or_else(|| {
-        let t = extract_partial_json_string(trimmed, "type")?;
-        let d = extract_partial_json_string(trimmed, "title")
-            .or_else(|| extract_partial_json_string(trimmed, "description"))
-            .unwrap_or_default();
-        let sc = extract_partial_json_string(trimmed, "scope")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let scope_part = sc.map(|s| format!("({s})")).unwrap_or_default();
-        if t.is_empty() && d.is_empty() {
-            None
-        } else {
-            Some(format!("{t}{scope_part}: {d}"))
-        }
-    });
+    let subject = extract_partial_json_string(trimmed, "subject")
+        .or_else(|| {
+            let t = extract_partial_json_string(trimmed, "type")?;
+            let d = extract_partial_json_string(trimmed, "title")
+                .or_else(|| extract_partial_json_string(trimmed, "description"))
+                .unwrap_or_default();
+            let sc = extract_partial_json_string(trimmed, "scope")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let scope_part = sc.map(|s| format!("({s})")).unwrap_or_default();
+            if t.is_empty() && d.is_empty() {
+                None
+            } else {
+                Some(format!("{t}{scope_part}: {d}"))
+            }
+        })
+        .or_else(|| extract_partial_json_string(trimmed, "group_purpose"));
     let overview = extract_partial_json_string(trimmed, "overview");
-    let bullets = extract_partial_json_string_array(trimmed, "bullets");
+    let bullets = {
+        let b = extract_partial_json_string_array(trimmed, "bullets");
+        if !b.is_empty() {
+            b
+        } else {
+            let bt = extract_partial_json_string_array(trimmed, "bullet_texts");
+            if !bt.is_empty() {
+                bt
+            } else {
+                extract_partial_json_string_array(trimmed, "changes")
+            }
+        }
+    };
     let body = extract_partial_json_string(trimmed, "body");
     let mut lines = Vec::new();
 

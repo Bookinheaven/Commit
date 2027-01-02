@@ -810,7 +810,9 @@ fn tui_feedback_multiline_editing_cancel_append_and_rendering() {
     assert!(review_txt.contains("Revised from: #1"));
     assert!(review_txt.contains("Feedback: \"Use fix\""));
 
-    // Navigate back to original candidate #1 cleanly.
+    // Earlier revision is collapsed by default; expand history to navigate back to original #1.
+    assert_eq!(state.hidden_revision_count(), 1);
+    state.toggle_revision_history();
     state.move_up();
     assert_eq!(state.candidate_cursor, 0);
     assert_eq!(state.selected_candidate().unwrap().candidate_id, "c1");

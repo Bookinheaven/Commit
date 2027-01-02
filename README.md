@@ -223,8 +223,10 @@ commit tui --path /path/to/repository
 | Review | `PgUp`/`K`, `PgDn`/`J` | Scroll candidate message & diagnostics |
 | Review | `c` | Copy full commit message (subject + body + footers) |
 | Review | `r` | Open multiline **Regenerate With Feedback** (`Enter` newline, `Ctrl+S`/`Alt+Enter` submit) |
-| Review | `C` | Preview & explicitly confirm `git commit` |
-| Review | `U` | Commit and push with **two separate approvals** |
+| Review | `a` / `C` | Accept & preview `git commit` (quality warnings stay visible and never block acceptance) |
+| Review | `U` | Accept, commit, and push with **two separate approvals** |
+| Review | `v` | Toggle full validation warnings & evidence details |
+| Review | `h` | Toggle collapsed revision history (show earlier parent revisions) |
 | Recovery | `Enter`/`r`, `d` | Resume selected eligible checkpoint / discard (asks confirm) |
 | Global | `Esc`, `Ctrl+C`, `?`, `q` | Back/cancel, force cancel (or quit when idle), help, quit |
 
@@ -461,7 +463,7 @@ commit config show --format json
 
 - **`commit` runs the old Python version:** Check `type -a commit` and remove/disable the legacy launcher or adjust `PATH` so `~/.cargo/bin` comes first.
 - **`Ollama unavailable`:** Confirm Ollama is running locally on loopback (`http://127.0.0.1:11434`) via `ollama list` and `commit doctor`.
-- **Large diff truncates or triggers `NeedsRevision`:** Re-run with `--strategy hierarchical` or `--profile quality`, or press `r` in `commit tui` to revise with feedback.
+- **Large diff truncates or shows `RevisionSuggested`:** Quality warnings never block explicit acceptance (`a`/`C`). To improve the message, re-run with `--strategy hierarchical` or `--profile quality`, or press `r` in `commit tui` to revise with feedback.
 - **CPU thermal pause during generation:** Commit pauses automatically at `95.0°C` and resumes once cooled to `<= 85.0°C`. Let the machine cool, switch to a smaller model, or use `--profile simple`.
 - **Incompatible legacy `config.toml`:** Back up `~/.config/commit/config.toml` and run `commit config init`.
 

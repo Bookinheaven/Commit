@@ -266,9 +266,26 @@ pub struct CandidateValidation {
     pub unknown_evidence_ids: Vec<String>,
 }
 
-/// Warning codes that block a candidate from passing the clean quality gate
-/// (distinct from advisory formatting preferences like line wrap or subject length).
-pub const QUALITY_GATE_BLOCKING_WARNING_CODES: &[&str] = &[
+/// Candidate review readiness separated strictly from Git execution preconditions.
+///
+/// Only [`CandidateReviewState::Invalid`] indicates a structural or integrity failure that
+/// prevents safe acceptance. Quality warnings and revision suggestions remain advisory so
+/// the developer retains final authority over the commit message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CandidateReviewState {
+    /// Valid candidate with no significant warnings.
+    Ready,
+    /// Valid candidate with advisory formatting or minor warnings; acceptable as-is.
+    ReadyWithWarnings,
+    /// Valid candidate where quality improvements are recommended; still manually acceptable.
+    RevisionSuggested,
+    /// Genuine structural or integrity failure preventing safe acceptance.
+    Invalid,
+}
+
+/// Warning codes where revision is recommended (advisory only — NEVER blocks human acceptance).
+pub const REVISION_RECOMMENDED_WARNING_CODES: &[&str] = &[
+    "duplicate_type_prefix",
     "filename_only_body",
     "type_behavior_mismatch",
     "type_file_mismatch",
@@ -293,31 +310,55 @@ pub const QUALITY_GATE_BLOCKING_WARNING_CODES: &[&str] = &[
     "subject_lists_multiple_symbols",
 ];
 
+/// Compatibility alias for [`REVISION_RECOMMENDED_WARNING_CODES`].
+/// These warnings suggest revision but do **not** block explicit human acceptance.
+pub const QUALITY_GATE_BLOCKING_WARNING_CODES: &[&str] = REVISION_RECOMMENDED_WARNING_CODES;
+
 impl CandidateValidation {
-    /// Warnings that indicate a substantive quality/grounding problem requiring revision.
+    /// Warnings that indicate a substantive quality/grounding issue where revision is suggested.
+    /// These remain advisory and never prevent explicit human acceptance.
     pub fn quality_gate_blocking_warnings(&self) -> Vec<&ValidationWarning> {
         self.warnings
             .iter()
-            .filter(|w| QUALITY_GATE_BLOCKING_WARNING_CODES.contains(&w.code))
+            .filter(|w| REVISION_RECOMMENDED_WARNING_CODES.contains(&w.code))
             .collect()
     }
 
-    /// True when the candidate has hard errors or quality-gate-blocking warnings.
+    /// True when the candidate is structurally valid and safe for explicit human acceptance
+    /// (even if stylistic or quality warnings are present).
+    pub fn is_acceptable(&self) -> bool {
+        self.status != ValidationStatus::Invalid
+    }
+
+    /// Distinct review readiness classification separated from Git execution preconditions.
+    pub fn review_state(&self) -> CandidateReviewState {
+        if self.status == ValidationStatus::Invalid {
+            CandidateReviewState::Invalid
+        } else if !self.quality_gate_blocking_warnings().is_empty() {
+            CandidateReviewState::RevisionSuggested
+        } else if !self.warnings.is_empty() {
+            CandidateReviewState::ReadyWithWarnings
+        } else {
+            CandidateReviewState::Ready
+        }
+    }
+
+    /// True when the candidate has fatal integrity errors or revision-recommended warnings.
+    ///
+    /// NOTE: A `true` return does **not** by itself prevent human acceptance — check
+    /// [`Self::is_acceptable`] to distinguish fatal invalidity from advisory suggestions.
     pub fn needs_revision(&self) -> bool {
         self.status == ValidationStatus::Invalid
             || !self.quality_gate_blocking_warnings().is_empty()
     }
 
-    /// Concise quality-gate classification separated from pure formatting advisories.
+    /// Concise review-state label shared across CLI and TUI output.
     pub fn quality_gate_status(&self) -> &'static str {
-        if self.status == ValidationStatus::Invalid {
-            "Rejected"
-        } else if !self.quality_gate_blocking_warnings().is_empty() {
-            "NeedsRevision"
-        } else if !self.warnings.is_empty() {
-            "CleanWithAdvisories"
-        } else {
-            "Clean"
+        match self.review_state() {
+            CandidateReviewState::Invalid => "Invalid",
+            CandidateReviewState::RevisionSuggested => "RevisionSuggested",
+            CandidateReviewState::ReadyWithWarnings => "ReadyWithWarnings",
+            CandidateReviewState::Ready => "Ready",
         }
     }
 }

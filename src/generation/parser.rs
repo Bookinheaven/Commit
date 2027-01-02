@@ -292,7 +292,7 @@ fn parse_structured_conventional_subject(
 }
 
 /// Strip a leading `<commit_type>[(scope)][!]:` prefix from `desc` when it duplicates `commit_type`.
-fn strip_duplicate_type_prefix<'a>(desc: &'a str, commit_type: &str) -> &'a str {
+pub fn strip_duplicate_type_prefix<'a>(desc: &'a str, commit_type: &str) -> &'a str {
     let mut cur = desc.trim_start();
     while let Some((prefix, rest)) = cur.split_once(':') {
         let prefix_no_bang = prefix.strip_suffix('!').unwrap_or(prefix).trim();
@@ -312,7 +312,7 @@ fn strip_duplicate_type_prefix<'a>(desc: &'a str, commit_type: &str) -> &'a str 
 }
 
 /// Collapse duplicated leading `<type>[(scope)][!]: <type>[(scope)][!]:` in legacy `subject` strings.
-fn dedupe_repeated_conventional_prefix(subject: &str) -> String {
+pub fn dedupe_repeated_conventional_prefix(subject: &str) -> String {
     let Some((prefix, rest)) = subject.split_once(':') else {
         return subject.to_string();
     };

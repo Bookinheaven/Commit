@@ -325,6 +325,18 @@ fn conventional_commit_scope_prefix_and_type_hardening() {
     );
     assert!(
         v_dup
+            .warnings
+            .iter()
+            .any(|w| w.code == "duplicate_type_prefix")
+    );
+    assert_eq!(v_dup.status, ValidationStatus::ValidWithWarnings);
+    assert!(v_dup.is_acceptable());
+    assert_eq!(
+        v_dup.review_state(),
+        commit::generation::CandidateReviewState::RevisionSuggested
+    );
+    assert!(
+        !v_dup
             .issues
             .iter()
             .any(|i| i.code == "duplicate_type_prefix")
@@ -730,8 +742,8 @@ fn prompt_leak_the_evidence_scope_and_quality_gate_blocking() {
         MessageStyle::Detailed,
     );
     assert_eq!(v_bad.status, ValidationStatus::Invalid);
-    assert!(v_bad.needs_revision());
-    assert_eq!(v_bad.quality_gate_status(), "Rejected");
+    assert!(!v_bad.is_acceptable());
+    assert_eq!(v_bad.quality_gate_status(), "Invalid");
     assert!(v_bad.issues.iter().any(|i| i.code == "invalid_scope"));
     assert!(
         v_bad
@@ -762,8 +774,8 @@ fn prompt_leak_the_evidence_scope_and_quality_gate_blocking() {
         );
         assert_eq!(v.status, ValidationStatus::ValidWithWarnings);
         assert!(v.warnings.iter().any(|w| w.code == "ungrounded_scope"));
-        assert!(v.needs_revision());
-        assert_eq!(v.quality_gate_status(), "NeedsRevision");
+        assert!(v.is_acceptable());
+        assert_eq!(v.quality_gate_status(), "RevisionSuggested");
     }
 
     for subj in [
@@ -807,8 +819,9 @@ fn prompt_leak_the_evidence_scope_and_quality_gate_blocking() {
         MessageStyle::Detailed,
     );
     assert_eq!(v_wrap.status, ValidationStatus::ValidWithWarnings);
+    assert!(v_wrap.is_acceptable());
     assert!(!v_wrap.needs_revision());
-    assert_eq!(v_wrap.quality_gate_status(), "CleanWithAdvisories");
+    assert_eq!(v_wrap.quality_gate_status(), "ReadyWithWarnings");
 
     // Filename-only body blocks quality gate.
     let (_, v_fn) = validate_candidate_with_style(
@@ -1358,8 +1371,9 @@ fn breaking_footer_duplicate_detection_and_quality_gate() {
             "expected breaking_footer_repeats_overview for '{token}', got {:?}",
             val.warnings
         );
+        assert!(val.is_acceptable());
         assert!(val.needs_revision());
-        assert_eq!(val.quality_gate_status(), "NeedsRevision");
+        assert_eq!(val.quality_gate_status(), "RevisionSuggested");
     }
 
     // Genuine distinct breaking-change footer stays advisory (CleanWithAdvisories).
@@ -1391,8 +1405,9 @@ fn breaking_footer_duplicate_detection_and_quality_gate() {
             .iter()
             .any(|w| w.code == "breaking_change_requires_review")
     );
+    assert!(val_ok.is_acceptable());
     assert!(!val_ok.needs_revision());
-    assert_eq!(val_ok.quality_gate_status(), "CleanWithAdvisories");
+    assert_eq!(val_ok.quality_gate_status(), "ReadyWithWarnings");
 
     // Duplicate overview footer is also caught when bullet list is empty.
     let no_bullets_dup = CommitMessage {
@@ -2165,8 +2180,9 @@ fn audit_canonical_validator_blocks_redundancy_and_relationship_noise() {
             .iter()
             .any(|w| w.code == "subject_repeats_type")
     );
+    assert!(v_feat.is_acceptable());
     assert!(v_feat.needs_revision());
-    assert_eq!(v_feat.quality_gate_status(), "NeedsRevision");
+    assert_eq!(v_feat.quality_gate_status(), "RevisionSuggested");
 
     // Heuristic relationship metadata leaked into commit bullets must be blocked canonically.
     let rel_noise = detailed_msg(

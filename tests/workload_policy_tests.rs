@@ -1067,3 +1067,98 @@ async fn default_standard_adaptive_execution_completes_above_former_65k_balanced
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&cp_dir);
 }
+
+#[tokio::test]
+async fn hierarchical_service_emits_live_phase_stage_and_cumulative_usage_events() {
+    use commit::provider::ProviderEvent;
+    use commit::supervisor::{OperationEventKind, StageState, create_event_channel};
+
+    let dir = init_multi_module_repo("wp_hier_events", 2, 12);
+    let (ev_tx, mut ev_rx) = create_event_channel(256);
+    let prov = MockProvider::new("m-local", 500, 75);
+    let svc = HierarchicalAnalysisService::new(
+        SubprocessGitBackend,
+        prov,
+        ResourceMonitor::new(MockProbe::normal()),
+        None,
+    )
+    .with_event_sender(ev_tx);
+
+    let req = HierarchicalAnalysisRequest {
+        operation_id: "op-live-events".to_string(),
+        model_id: "m-local".to_string(),
+        convention_rules: CommitConventionRules::default(),
+        options: GenerationOptions::default(),
+        limits: HierarchicalBudgetLimits::for_profile(ResourceProfile::Balanced),
+        policy_inputs: EffectivePolicyInputs::default(),
+    };
+    let res = svc
+        .execute(&dir, &req, &ExecutionControls::new(), fixed_time())
+        .await;
+    assert_eq!(res.final_state, OperationState::Completed);
+
+    let mut phases = Vec::new();
+    let mut stage_runs = 0usize;
+    let mut usage_inputs = Vec::new();
+    while let Ok(ev) = ev_rx.try_recv() {
+        match ev.kind {
+            OperationEventKind::OperationStateChanged { to, detail, .. } => {
+                phases.push((to, detail));
+            }
+            OperationEventKind::StageStateChanged {
+                to: StageState::Running,
+                ..
+            } => {
+                stage_runs += 1;
+            }
+            OperationEventKind::Provider { event, .. } => {
+                if let ProviderEvent::Usage(u) = *event
+                    && let Some(i) = u.input_tokens
+                {
+                    usage_inputs.push(i);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    assert!(
+        phases
+            .iter()
+            .any(|(s, _)| *s == OperationState::CapturingSnapshot)
+    );
+    assert!(
+        phases
+            .iter()
+            .any(|(s, _)| *s == OperationState::ProcessingDiff)
+    );
+    assert!(
+        phases
+            .iter()
+            .any(|(s, _)| *s == OperationState::AnalyzingChanges)
+    );
+    assert!(
+        phases
+            .iter()
+            .any(|(s, d)| *s == OperationState::Executing && d.contains("Analyzing unit 1/2"))
+    );
+    assert!(
+        phases
+            .iter()
+            .any(|(s, d)| *s == OperationState::Executing && d.contains("Synthesiz"))
+    );
+    assert!(
+        stage_runs >= 3,
+        "expected >=3 Running stage events, got {stage_runs}"
+    );
+    assert!(
+        usage_inputs.len() >= 3,
+        "expected cumulative Usage events, got {usage_inputs:?}"
+    );
+    assert!(
+        usage_inputs.windows(2).all(|w| w[1] >= w[0]),
+        "cumulative usage events must be monotonic: {usage_inputs:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
