@@ -216,19 +216,25 @@ commit tui --path /path/to/repository
 | Screen / Action | Key(s) | Description |
 |---|---|---|
 | Overview | `Enter` / `g` | Generate commit-message candidate(s) from staged changes |
+| Overview / Review | `s` | Open **Generation Settings** (Profile, Style, Strategy, Model, Workload; `Enter` session-only, `w`/`Ctrl+S` save default, `Esc` cancel) |
+| Overview | `p` | Quick-cycle **Profile** (`Simple` / `Balanced` / `Quality`, session-only) |
+| Overview | `t` | Quick-toggle **Message Style** (`Detailed` / `Concise`, session-only) |
 | Overview / Review | `m` | Open local model selector |
 | Overview / Paused / Error | `R` | Open checkpoint recovery screen |
-| Generation | `p` / `P` | Graceful pause / cancel-and-pause (saves checkpoint) |
+| Generation | `p` / `P` | Graceful pause / cancel-and-pause (saves checkpoint; shows live unit/batch/token progress & preview) |
 | Review | `↑`/`k`, `↓`/`j` | Navigate generated candidates |
 | Review | `PgUp`/`K`, `PgDn`/`J` | Scroll candidate message & diagnostics |
-| Review | `c` | Copy full commit message (subject + body + footers) |
+| Review | `e` | Open inline multiline **Edit Message** (`USER EDITED`, exact text preserved verbatim; `Ctrl+S`/`Alt+Enter` save) |
 | Review | `r` | Open multiline **Regenerate With Feedback** (`Enter` newline, `Ctrl+S`/`Alt+Enter` submit) |
-| Review | `a` / `C` | Accept & preview `git commit` (quality warnings stay visible and never block acceptance) |
+| Review | `c` | Copy full commit message (subject + body + footers, or exact user-edited text) |
+| Review | `a` / `C` | Accept & preview `git commit` (warnings stay visible; Git approval remains separate) |
 | Review | `U` | Accept, commit, and push with **two separate approvals** |
 | Review | `v` | Toggle full validation warnings & evidence details |
-| Review | `h` | Toggle collapsed revision history (show earlier parent revisions) |
+| Review | `h` | Toggle collapsed revision history (show earlier parent/LLM revisions) |
 | Recovery | `Enter`/`r`, `d` | Resume selected eligible checkpoint / discard (asks confirm) |
 | Global | `Esc`, `Ctrl+C`, `?`, `q` | Back/cancel, force cancel (or quit when idle), help, quit |
+
+Review badges clearly separate LLM quality ownership from user-authored edits: **`READY FOR REVIEW`** (LLM candidate passed the quality gate), **`READY WITH WARNINGS`** (minor advisories), **`NOT QUALITY-APPROVED`** (LLM revision did not clear quality findings — revise, edit, or accept draft explicitly), **`USER EDITED`** (user-authored exact text; stylistic warnings are informational only), and **`INVALID`** (structural/integrity failure).
 
 ---
 
@@ -240,7 +246,7 @@ commit tui --path /path/to/repository
 | `commit generate [OPTIONS]` | Generate candidate(s) without mutating Git state |
 | `commit snapshot [--format text\|json]` | Inspect staged Git snapshot without calling AI models |
 | `commit models [--format text\|json]` | List local Ollama availability, installed, and loaded models (read-only) |
-| `commit config [show\|init]` | Inspect effective config or write default TOML config |
+| `commit config [show\|set\|init]` | Inspect effective config with source provenance, save defaults, or write default TOML config |
 | `commit doctor [--format text\|json]` | Run sanitized Git, Ollama, hardware, and config diagnostics |
 | `commit git <SUBCOMMAND>` | Read-only inspection or human-approved Git operations |
 
@@ -249,9 +255,9 @@ commit tui --path /path/to/repository
 | Option | Default | Values / Notes |
 |---|---|---|
 | `--path <PATH>` | `.` | Path inside the target Git repository |
-| `--model <MODEL>` | configured | Explicitly pin a local Ollama model ID |
-| `--profile <PROFILE>` | `balanced` | `simple`, `balanced`, `quality` (controls analysis depth, effort, and preferred batch sizing — not max repository size) |
-| `--style <STYLE>` | `detailed` | `detailed` (subject + overview + bullets) or `concise` |
+| `-m`, `--model <MODEL>` | configured | Explicitly pin a local Ollama model ID |
+| `-p`, `--profile <PROFILE>` | `balanced` | `simple`, `balanced`, `quality` (controls analysis depth, effort, and preferred batch sizing — not max repository size) |
+| `-s`, `--style <STYLE>` | `detailed` | `detailed` (subject + overview + bullets) or `concise` (subject + short overview) |
 | `--convention <CONV>` | `conventional` | `conventional` (Conventional Commits) or `custom` |
 | `--strategy <STRATEGY>` | `auto` | `auto` (matches dry-run planner), `single`, or `hierarchical` |
 | `--workload <WORKLOAD>` | `standard` | `standard` (adaptive sequential, no arbitrary cumulative cutoff), `extended`, or `custom` (optional explicit user-defined session budgets) |
@@ -262,7 +268,7 @@ commit tui --path /path/to/repository
 | `--max-workload-units <N>` | mode default | Finite max analysis units (`extended`/`custom`) |
 | `--max-workload-batches <N>` | mode default | Finite max sequential batches (`extended`/`custom`) |
 | `--resume <OP_ID>` | none | Strictly resume a compatible checkpointed hierarchical operation by ID |
-| `--count <1-5>` | `1` | Sequential candidate count (no invented ranking score) |
+| `-n`, `--count <1-5>` | `1` | Sequential candidate count (no invented ranking score) |
 | `--context <TEXT>` | none | Optional developer note (isolated from untrusted repo content) |
 | `--dry-run-plan` | off | Print planned analysis units, estimated input tokens, and limits without inference |
 | `--format <FORMAT>` | `text` | `text` or `json` |
@@ -270,14 +276,23 @@ commit tui --path /path/to/repository
 Examples:
 
 ```bash
+# Quick generation with short flags
+commit generate -p quality -s concise
+commit generate -p simple -m qwen2.5-coder:3b
+
+# Save persistent defaults and inspect effective config with source provenance
+commit config set profile quality
+commit config set style concise
+commit config show
+
 # Preview strategy and estimated prompt size with zero model calls
 commit generate --strategy hierarchical --dry-run-plan --format json
 
 # Generate a concise commit message with explicit context
-commit generate --style concise --context "Part of the auth token refactor"
+commit generate -s concise --context "Part of the auth token refactor"
 
 # Generate 3 sequential candidates as machine-readable JSON
-commit generate --model qwen2.5-coder:3b --count 3 --format json
+commit generate -m qwen2.5-coder:3b -n 3 --format json
 ```
 
 ### Human-approved Git workflows (`commit git`)

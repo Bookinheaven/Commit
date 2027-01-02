@@ -5,11 +5,32 @@ All notable changes to **Commit** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.2.1] - 2026-12-26
+## [0.2.1] - 2027-01-02
 
-Quality-regression and pre-release correctness patch for the Rust-native CLI.
+Quality, large-repository scalability, UX settings, and ownership release for the Rust-native CLI.
+
+### Added
+- **TUI Generation Settings & quick switches:**
+  - Added dedicated `Generation Settings` screen (`s`) exposing **Profile** (`Simple`, `Balanced`, `Quality`), **Message Style** (`Detailed`, `Concise`), **Strategy** (`Auto`, `Single`, `Hierarchical`), **Model**, and **Workload Policy** (`Standard`, `Extended`).
+  - Distinguished session-only updates (`Enter`, plus Overview quick-cycle `p` for Profile and `t` for Style) from explicit atomic persistence (`w` / `Ctrl+S` to `config.toml`), with `Esc` canceling unsaved edits and active runs keeping their captured configuration snapshot.
+- **Authoritative inline commit-message editing (`e`):**
+  - Added multiline `EditMessage` screen preserving exact user-entered text verbatim with `CandidateProvenance::UserEdited`, clearing `quality_approved`, preserving the untouched original LLM candidate in collapsible revision history (`h`), never triggering auto-revision, and keeping stylistic warnings informational only.
+- **Bounded internal LLM quality revision & clear ownership states:**
+  - Added `CandidateProvenance` (`LlmGenerated`, `LlmRevised`, `UserEdited`), `CandidateReviewState` (`Ready`, `ReadyWithWarnings`, `RevisionSuggested`, `Invalid`), `candidate_quality_rank()` (never rewarding verbosity), and shared `check_candidate_acceptance()` across CLI and TUI.
+  - Added single bounded internal LLM quality revision in single-pass generation citing exact validator findings; returns only the winning candidate and honestly marks unapproved results (`NOT QUALITY-APPROVED`) if defects remain.
+  - Added review screen toggles `v` (validation details) and `h` (collapsed revision history), plus `a`/`C` accept-into-preview (warnings preserved visibly on `GitPreview`; Git approval stays strictly separate).
+- **Adaptive sequential execution & live hierarchical TUI progress:**
+  - Removed arbitrary default cumulative input-token, output-token, unit, and batch-count cutoffs under default `Standard` execution; finite staged snapshots execute sequentially with rendered-fit sub-file partitioning, slot-ID multistage synthesis, resumable checkpoints, and live thermal/RAM/VRAM protections.
+  - Optional user-defined `Extended` / `Custom` session budgets remain strictly enforced when explicitly configured (and on legacy checkpoints).
+  - Wired non-blocking phase, unit/batch progress, live stream preview, and cumulative provider-reported token updates from `HierarchicalAnalysisService` into the TUI.
+- **Simplified CLI & configuration provenance:**
+  - Added short flags on `commit generate` (`-p`/`--profile`, `-s`/`--style`, `-m`/`--model`, `-n`/`--count`) with practical `--help` examples.
+  - Added `commit config set <key> <value>` (`profile`, `style`, `model`, `convention`, `count`, `workload`) with actionable validation errors.
+  - Added `ConfigValueSource` provenance (`default`, `user config`, `repo config`, `CLI override`, `session override`) in `commit config show` text and JSON output.
 
 ### Fixed
+- **Duplicate conventional type prefix at the source:** Applied shared `strip_duplicate_type_prefix` / `dedupe_repeated_conventional_prefix` across single-pass, multistage, standard, and legacy hierarchical synthesis header assemblers, and downgraded `duplicate_type_prefix` validation to an advisory warning.
+- **Hierarchical `Concise` style propagation:** `MessageStyle::Concise` now emits only the concise overview paragraph in hierarchical synthesis instead of always appending a verbose bullet list.
 - **Commit-message quality parity with legacy Python `v0.1.0`:**
   - Lowered default generation temperature from `0.2` to `0.1` for more deterministic, grounded output.
   - Omitted raw `-` diff bodies, AST symbols, and imports for deleted regular files when 6 or more regular files are deleted (keeping deletion counts and paths in `STAGED MANIFEST` / `DELETE-ONLY` summaries), removed raw snapshot fingerprint / HEAD OID / blob OID noise, explicitly marked renames with `RENAMED from <old>`, and emitted `COVERAGE & OMISSIONS` only when evidence is partial or omitted.
